@@ -21,6 +21,8 @@ func TestMessageEncodingIsStableAcrossRoundTrip(t *testing.T) {
 		"content and image":     {Role: "user", Content: "look", Parts: []ContentPart{image}},
 		"image only":            {Role: "tool", Parts: []ContentPart{image}},
 		"empty":                 {Role: "assistant"},
+		"hosted search": {Role: "assistant", Content: "answer", HostedSearch: []HostedSearch{
+			{Type: "web_search", ID: "s1", Status: "completed", Queries: []string{"q"}, Sources: []SearchSource{{}}}}},
 	}
 	for name, message := range messages {
 		t.Run(name, func(t *testing.T) {
@@ -41,6 +43,9 @@ func TestMessageEncodingIsStableAcrossRoundTrip(t *testing.T) {
 			}
 			if got, want := decoded.TextContent(), message.TextContent(); got != want {
 				t.Fatalf("text changed: %q, want %q", got, want)
+			}
+			if got, want := len(decoded.HostedSearch), len(message.HostedSearch); got != want {
+				t.Fatalf("hosted searches read back = %d, want %d", got, want)
 			}
 		})
 	}

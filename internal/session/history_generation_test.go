@@ -86,7 +86,8 @@ func TestMetadataWriteDoesNotStaleHistory(t *testing.T) {
 	}
 }
 
-// 不认识写入计数的旧版本改写文件时会把计数丢掉；这仍然算记录被别处改写。
+// 不认识写入计数的旧版本改写文件时会把计数丢掉。它只改了元数据时不算记录被改写，
+// 回合照常保存；它改了消息时才算。
 func TestLegacyWriterStalesHistory(t *testing.T) {
 	store, id := openGenerationStore(t)
 	h, msgs, err := store.History(id, []ai.Message{{Role: "system", Content: "system"}})
@@ -109,12 +110,32 @@ func TestLegacyWriterStalesHistory(t *testing.T) {
 	if err := os.WriteFile(path, stripped, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if stale, err := store.HistoryStale(id, h); err != nil || !stale {
-		t.Fatalf("stale after legacy rewrite = %v, %v", stale, err)
+	if stale, err := store.HistoryStale(id, h); err != nil || stale {
+		t.Fatalf("stale after legacy metadata rewrite = %v, %v", stale, err)
 	}
 	msgs = append(msgs, ai.Message{Role: "assistant", Content: "a"})
+	if err := store.SaveHistory(id, h, msgs, "model", "provider"); err != nil {
+		t.Fatalf("save after legacy metadata rewrite: %v", err)
+	}
+
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripped = regexp.MustCompile(`,"history_generation":\d+`).ReplaceAll(data, nil)
+	edited := bytes.Replace(stripped, []byte(`"content":"q"`), []byte(`"content":"edited elsewhere"`), 1)
+	if bytes.Equal(edited, data) || bytes.Equal(edited, stripped) {
+		t.Fatal("legacy edit did not change the transcript")
+	}
+	if err := os.WriteFile(path, edited, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if stale, err := store.HistoryStale(id, h); err != nil || !stale {
+		t.Fatalf("stale after legacy message edit = %v, %v", stale, err)
+	}
+	msgs = append(msgs, ai.Message{Role: "user", Content: "next"})
 	if err := store.SaveHistory(id, h, msgs, "model", "provider"); !errors.Is(err, ErrHistoryStale) {
-		t.Fatalf("save over legacy rewrite = %v", err)
+		t.Fatalf("save over legacy message edit = %v", err)
 	}
 }
 

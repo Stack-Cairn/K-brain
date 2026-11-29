@@ -22,8 +22,9 @@ type History struct {
 	generation uint64
 	// tracked 为真表示这个 History 来自磁盘上的会话；零值 History 不参与过期判断。
 	tracked bool
-	// revision 只在加载时磁盘计数为 0 时记录（旧版本写的文件没有计数），
-	// 用来发现旧版本进程随后的写入；本进程保存一次后计数不再为 0，它就不再使用。
+	// revision 是同步时的记录版本（内容哈希），只在磁盘计数为 0 时使用：
+	// 旧版本写的文件没有计数，旧版本进程改写文件时也会把计数丢掉，
+	// 这两种情况下靠内容比对判断消息有没有变。
 	revision string
 	// synced 是最后一次与磁盘同步时的 next：序号小于它的消息磁盘上已有，
 	// 大于等于它的是此后在内存里新增、还没写进磁盘的消息。
@@ -47,10 +48,12 @@ func (h *History) staleAgainst(d *sessionData) bool {
 	if !h.tracked {
 		return false
 	}
-	if d.Generation != h.generation {
-		return true
+	// 磁盘上没有计数：文件是旧版本写的，或者旧版本进程重写时把计数丢掉了。
+	// 旧版本只改标题、用量这类元数据也会走到这里，所以看消息内容有没有变。
+	if d.Generation == 0 {
+		return h.revision != d.revision()
 	}
-	return d.Generation == 0 && h.revision != d.revision()
+	return d.Generation != h.generation
 }
 
 func (h *History) staleError(d *sessionData) error {
@@ -59,8 +62,11 @@ func (h *History) staleError(d *sessionData) error {
 
 // syncedWith 记下 h 与磁盘上的记录 d 一致。
 func (h *History) syncedWith(d *sessionData) {
-	h.tracked, h.generation, h.revision = true, d.Generation, ""
-	if d.Generation == 0 {
+	h.tracked, h.generation = true, d.Generation
+	// write 刚算过写出内容的记录版本，放在 baseline 里；从磁盘读出的 d 现算。
+	if d.hasBaseline {
+		h.revision = d.baseline
+	} else {
 		h.revision = d.revision()
 	}
 }

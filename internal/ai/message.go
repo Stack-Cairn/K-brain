@@ -178,6 +178,9 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	m.PromptSnapshots = raw.PromptSnapshots
 	m.StopReason, m.RawStopReason, m.Error, m.ErrorDetail = raw.StopReason, raw.RawStopReason, raw.Error, raw.ErrorDetail
 	m.CancelReason = raw.CancelReason
+	// Written by MarshalJSON; dropping it here lost a reply's search sources on
+	// reload and made the stored encoding differ from the one in memory.
+	m.HostedSearch = raw.HostedSearch
 	if len(raw.Content) == 0 {
 		return nil
 	}
