@@ -145,7 +145,12 @@ func TestReviewLegacyRenameDuringRunThenNextRun(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		data = regexp.MustCompile(`,"history_stamp":"[0-9a-f]+"`).ReplaceAll(data, nil)
+		stripped := regexp.MustCompile(`,"history_stamp":"[0-9a-f]+"`).ReplaceAll(data, nil)
+		if len(stripped) == len(data) {
+			t.Error("transcript carries no history_stamp to drop")
+			return
+		}
+		data = stripped
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Error(err)
 		}
