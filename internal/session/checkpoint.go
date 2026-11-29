@@ -6,7 +6,7 @@ import "fmt"
 // apply must undo its filesystem changes if commit fails.
 func (s *Store) RewindSnapshots(id string, from int, expected map[int]string, apply func(commit func() error) error) error {
 	return s.withLock(func() error {
-		d, err := s.read(id)
+		d, err := s.readForWrite(id)
 		if err != nil {
 			return err
 		}

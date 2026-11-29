@@ -3,6 +3,8 @@ package session
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +29,8 @@ type metadataRecord struct {
 	Meta
 	CreatedAt time.Time `json:"created_at"`
 	Todos     string    `json:"todos,omitempty"`
+	// HistoryStamp 见 sessionData.Stamp。
+	HistoryStamp string `json:"history_stamp,omitempty"`
 }
 
 type messageRecord struct {
@@ -45,6 +49,17 @@ func (s *Store) read(id string) (*sessionData, error) {
 		return nil, fmt.Errorf("invalid session id %q", id)
 	}
 	return s.readPath(id, path)
+}
+
+// readForWrite 是准备改写后再 write 的读取：记下此刻的记录版本，
+// write 据此判断消息或压缩记录有没有变。
+func (s *Store) readForWrite(id string) (*sessionData, error) {
+	d, err := s.read(id)
+	if err != nil {
+		return nil, err
+	}
+	d.baseline, d.hasBaseline = d.revision(), true
+	return d, nil
 }
 
 func (s *Store) readPath(id, path string) (*sessionData, error) {
@@ -111,6 +126,7 @@ func (s *Store) readPath(id, path string) (*sessionData, error) {
 			}
 			d = newData(m.Meta)
 			d.CreatedAt, d.Meta.CreatedAt, d.Todos = m.CreatedAt, m.CreatedAt, m.Todos
+			d.Stamp = m.HistoryStamp
 		case "message":
 			var m messageRecord
 			if err := json.Unmarshal(r.Payload, &m); err != nil {
@@ -193,6 +209,18 @@ func (s *Store) write(d *sessionData) error {
 		return err
 	}
 	defer func() { _ = f.Close(); _ = os.Remove(f.Name()) }()
+	// 消息或压缩记录变了才换 Stamp：只改元数据（标题、置顶、用量）的写入
+	// 不应让正在运行的回合以为记录被别处改写。新建的会话，以及没有基线的写入，
+	// 一律换。
+	stamp := d.Stamp
+	current := d.revision()
+	if !d.hasBaseline || current != d.baseline {
+		var fresh [12]byte
+		if _, err := rand.Read(fresh[:]); err != nil {
+			return err
+		}
+		stamp = hex.EncodeToString(fresh[:])
+	}
 	writer := bufio.NewWriter(f)
 	enc := json.NewEncoder(writer)
 	enc.SetEscapeHTML(false)
@@ -202,7 +230,7 @@ func (s *Store) write(d *sessionData) error {
 			Payload any    `json:"payload"`
 		}{kind, value})
 	}
-	if err := emit("session_meta", metadataRecord{Version: transcriptVersion, Meta: d.Meta, CreatedAt: d.CreatedAt, Todos: d.Todos}); err != nil {
+	if err := emit("session_meta", metadataRecord{Version: transcriptVersion, Meta: d.Meta, CreatedAt: d.CreatedAt, Todos: d.Todos, HistoryStamp: stamp}); err != nil {
 		return err
 	}
 	for _, seq := range sortedKeys(d.Messages) {
@@ -248,6 +276,7 @@ func (s *Store) write(d *sessionData) error {
 	if err := renameRetry(f.Name(), path); err != nil {
 		return err
 	}
+	d.Stamp, d.baseline, d.hasBaseline = stamp, current, true
 	s.bumpSyncBeacon()
 	return s.updateSummaryAfterWriteLocked(d, path)
 }

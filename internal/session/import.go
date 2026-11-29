@@ -128,7 +128,7 @@ func (s *Store) ImportOrUpdateHistory(id, sourceID, fingerprint, contentFingerpr
 		if err != nil {
 			return err
 		}
-		existing, readErr := s.read(id)
+		existing, readErr := s.readForWrite(id)
 		if readErr == nil {
 			if existing.Meta.ImportSourceID == sourceID && existing.Meta.ImportFingerprint == fingerprint && existing.Meta.ImportContentFingerprint == contentFingerprint {
 				result.Outcome = ImportAlready
@@ -296,8 +296,10 @@ func modifiedSinceImport(d *sessionData) bool {
 }
 
 // sameImportedMessage compares the identity and content of two messages: id,
-// role, text, attachments, reasoning, tool calls and results, and hosted
-// search. Messages without an id compare by position and content, which is
+// role, text, attachments, reasoning, and tool calls and results. Hosted
+// search is left out: sessions imported before transcripts read it back hold
+// none, and the incoming copy of the same message would then look diverged.
+// Messages without an id compare by position and content, which is
 // also what their derived canonical id is made of. Display metadata (usage,
 // model, timestamps, stop reason) is not compared: the update replaces it
 // with the incoming copy anyway.
@@ -307,15 +309,14 @@ func sameImportedMessage(a, b ai.Message) bool {
 
 func importedMessageKey(m ai.Message) []byte {
 	raw, _ := json.Marshal(struct {
-		ID           string            `json:"id"`
-		Role         string            `json:"role"`
-		Content      string            `json:"content"`
-		Parts        []ai.ContentPart  `json:"parts"`
-		Reasoning    string            `json:"reasoning"`
-		ToolCalls    []ai.ToolCall     `json:"tool_calls"`
-		ToolCallID   string            `json:"tool_call_id"`
-		Name         string            `json:"name"`
-		HostedSearch []ai.HostedSearch `json:"hosted_search"`
-	}{m.ID, m.Role, m.Content, m.Parts, m.Reasoning, m.ToolCalls, m.ToolCallID, m.Name, m.HostedSearch})
+		ID         string           `json:"id"`
+		Role       string           `json:"role"`
+		Content    string           `json:"content"`
+		Parts      []ai.ContentPart `json:"parts"`
+		Reasoning  string           `json:"reasoning"`
+		ToolCalls  []ai.ToolCall    `json:"tool_calls"`
+		ToolCallID string           `json:"tool_call_id"`
+		Name       string           `json:"name"`
+	}{m.ID, m.Role, m.Content, m.Parts, m.Reasoning, m.ToolCalls, m.ToolCallID, m.Name})
 	return raw
 }

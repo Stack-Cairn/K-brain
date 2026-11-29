@@ -91,7 +91,7 @@ func (s *Store) SetCWD(id, cwd string) error {
 		} else if err != nil {
 			return err
 		}
-		d, err := s.read(id)
+		d, err := s.readForWrite(id)
 		if err != nil {
 			return err
 		}
