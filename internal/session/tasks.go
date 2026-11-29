@@ -38,7 +38,7 @@ func (s *Store) SaveSubagentTranscript(parentID, taskID string, msgs []ai.Messag
 	}
 	id := subagentSessionID(parentID, taskID)
 	err := s.withLock(func() error {
-		d, err := s.read(id)
+		d, err := s.readForWrite(id)
 		if errors.Is(err, ErrNotFound) {
 			cwd := ""
 			if parent, parentErr := s.read(parentID); parentErr == nil {

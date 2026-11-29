@@ -146,7 +146,19 @@ func (m Message) MarshalJSON() ([]byte, error) {
 		CancelReason: m.CancelReason,
 	}
 	if len(m.Parts) > 0 {
-		w.Content = m.ContentParts()
+		// UnmarshalJSON lifts a leading text part into Content, so write the
+		// form that reading it back and writing it again would give. The
+		// session revision hashes this encoding; a message that changed shape
+		// across a save made the saver's own history look stale.
+		parts := m.ContentParts()
+		if parts[0].Type == "text" && parts[0].Text != "" {
+			parts[0] = ContentPart{Type: "text", Text: parts[0].Text}
+		}
+		if len(parts) == 1 && parts[0].Type == "text" && parts[0].Text != "" {
+			w.Content = parts[0].Text
+		} else {
+			w.Content = parts
+		}
 	}
 	return json.Marshal(w)
 }

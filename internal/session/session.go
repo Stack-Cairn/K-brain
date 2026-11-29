@@ -135,6 +135,12 @@ type sessionData struct {
 	Snapshots   map[int]string
 	Schedules   map[int]Schedule
 	Compactions map[int]Compaction
+	// Generation 是消息或压缩记录被改写的次数，随元数据记录保存（见 write）。
+	// 不认识这个字段的旧版本写文件时会把它丢掉，读出来是 0。
+	Generation uint64
+	// baseline 是 readForWrite 读出时的记录版本；write 拿它判断消息有没有被改写。
+	baseline    string
+	hasBaseline bool
 }
 
 func newData(meta Meta) *sessionData {
@@ -319,7 +325,7 @@ func (s *Store) get(id string) (d *sessionData, err error) {
 
 func (s *Store) update(id string, fn func(*sessionData) error) error {
 	return s.withLock(func() error {
-		d, err := s.read(id)
+		d, err := s.readForWrite(id)
 		if err != nil {
 			return err
 		}

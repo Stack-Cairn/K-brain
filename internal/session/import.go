@@ -128,7 +128,7 @@ func (s *Store) ImportOrUpdateHistory(id, sourceID, fingerprint, contentFingerpr
 		if err != nil {
 			return err
 		}
-		existing, readErr := s.read(id)
+		existing, readErr := s.readForWrite(id)
 		if readErr == nil {
 			if existing.Meta.ImportSourceID == sourceID && existing.Meta.ImportFingerprint == fingerprint && existing.Meta.ImportContentFingerprint == contentFingerprint {
 				result.Outcome = ImportAlready

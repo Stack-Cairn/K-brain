@@ -145,7 +145,7 @@ func (s *Store) HistorySnapshot(id string) (out HistorySnapshot, err error) {
 // A nil replacement forks through the anchor's reply; otherwise it replaces the raw suffix.
 func (s *Store) MutateHistory(id, messageID, expectedRevision, title string, replacement *ai.Message) (resultID string, err error) {
 	err = s.withLock(func() error {
-		d, e := s.read(id)
+		d, e := s.readForWrite(id)
 		if e != nil {
 			return e
 		}

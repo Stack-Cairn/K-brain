@@ -37,12 +37,12 @@ func (s *Store) TruncateHistory(id string, h *History, cut int) error {
 	if len(h.pending) > 0 || len(h.compactions) > 0 {
 		return fmt.Errorf("save history before rewinding")
 	}
-	var saved string
+	var written *sessionData
 	err = s.updateMessages(id, func(d *sessionData) error {
-		if h.revision != "" && h.revision != d.revision() {
-			return ErrHistoryStale
+		if h.staleAgainst(d) {
+			return h.staleError(d)
 		}
-		defer func() { saved = d.revision() }()
+		written = d
 		for seq := range d.Messages {
 			if seq >= boundary {
 				delete(d.Messages, seq)
@@ -66,13 +66,15 @@ func (s *Store) TruncateHistory(id string, h *History, cut int) error {
 	h.refs = slices.Clone(h.refs[:cut])
 	h.raw = slices.DeleteFunc(h.raw, func(seq int) bool { return seq >= boundary })
 	h.next = boundary
-	h.revision = saved
+	h.synced = min(h.synced, boundary)
+	h.syncedWith(written)
 	return nil
 }
 
 func (s *Store) UndoCompaction(id string, initial []ai.Message) (*History, []ai.Message, error) {
 	var h *History
 	var msgs []ai.Message
+	var written *sessionData
 	err := s.updateMessages(id, func(d *sessionData) error {
 		keys := sortedKeys(d.Compactions)
 		if len(keys) == 0 {
@@ -80,11 +82,14 @@ func (s *Store) UndoCompaction(id string, initial []ai.Message) (*History, []ai.
 		}
 		delete(d.Compactions, keys[len(keys)-1])
 		h, msgs = d.history(initial)
+		written = d
 		return nil
 	})
 	if err != nil {
 		return nil, nil, err
 	}
+	// 写入推进了计数；h 是在写入前由 d 构造的，这里对齐到写入后的计数。
+	h.syncedWith(written)
 	return h, msgs, nil
 }
 
