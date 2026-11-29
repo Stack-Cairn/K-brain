@@ -16,7 +16,7 @@ func (a *Agent) PlanMode() bool           { return a.planMode != nil && a.planMo
 
 func planToolAllowed(name string) bool {
 	switch name {
-	case "read", "grep", "glob", "list", "web_fetch", "web_search", "lsp", "question", "todowrite", "Read", "Image", "List", "Glob", "Grep", "AskUserQuestion", "ExitPlanMode":
+	case "read", "grep", "glob", "list", "web_fetch", "web_search", "lsp", "question", "todowrite", "Read", "Image", "List", "Glob", "Grep", "AskUserQuestion", "ExitPlanMode", tools.ReadConversationToolName:
 		return true
 	default:
 		return false

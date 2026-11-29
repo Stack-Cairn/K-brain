@@ -746,6 +746,20 @@ type RunOptions struct {
 	// block, and such blocks and .html files written by the Write tool are
 	// published as preview.created.
 	HTMLPreviews bool `json:"html_previews,omitempty"`
+	// ReferencedConversations (capability conversation_references) are earlier
+	// conversations the user picked for this message. Only this run may read
+	// them, through the ReadConversation tool; background wake-ups do not
+	// inherit them.
+	ReferencedConversations []ReferencedConversation `json:"referenced_conversations,omitempty"`
+}
+
+// ReferencedConversation is one conversation a run may read. ID is the client's
+// conversation id, as it appears in the prompt's conversation: link; SessionID is
+// the K-brain session holding its history; Title is shown to the model.
+type ReferencedConversation struct {
+	ID        string `json:"id"`
+	SessionID string `json:"session_id"`
+	Title     string `json:"title,omitempty"`
 }
 
 // PreviewCreated is an HTML preview kept for a session.

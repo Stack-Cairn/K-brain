@@ -24,7 +24,7 @@ func (s *Server) replayRunLocked(rt *runtimeSession, in protocol.PromptRequest) 
 	}
 	matches := old.Kind != "compact" && old.RequestHash != "" && old.RequestHash == hashPrompt(in)
 	if !matches && old.Kind != "compact" && rt.agent != nil {
-		options, err := normalizeRunOptions(in.Options, rt.agent.WorkingDir, rt.agent.KnownTools())
+		options, err := s.normalizeSessionRunOptions(rt, in.Options, rt.agent.WorkingDir)
 		if err == nil {
 			normalized := in
 			normalized.Options = &options
@@ -148,7 +148,7 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 	// Plugins may have been enabled, disabled or (un)trusted since the last turn.
 	s.syncPluginTools(rt.agent)
 	// Normalize after model selection so model-specific tools and MCP filters are current.
-	options, err := normalizeRunOptions(in.Options, rt.agent.WorkingDir, rt.agent.KnownTools())
+	options, err := s.normalizeSessionRunOptions(rt, in.Options, rt.agent.WorkingDir)
 	if err != nil {
 		return fail(400, err.Error())
 	}

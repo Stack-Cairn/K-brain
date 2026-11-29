@@ -1565,7 +1565,7 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	progress := &runProgress{started: time.Now(), publish: rt.publish}
 	progress.phase("preparing")
 	rt.mu.Lock()
-	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withSSHManagerTool(s.clientTools(rt, options.ClientTools), rt.agent.WorkingDir, options))
+	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, options.ClientTools), rt.agent.WorkingDir, options), options))
 	rt.mu.Unlock()
 	defer func() {
 		rt.mu.Lock()

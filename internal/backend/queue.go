@@ -408,7 +408,7 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request, id string, 
 		writeJSONError(w, 429, "session queue capacity reached")
 		return
 	}
-	if options, err := normalizeRunOptions(submit.Request.Options, rt.workingDir(), rt.agent.KnownTools()); err != nil {
+	if options, err := s.normalizeSessionRunOptions(rt, submit.Request.Options, rt.workingDir()); err != nil {
 		writeJSONError(w, 400, err.Error())
 		return
 	} else if _, err := s.runSandboxPolicy(rt.agent.SandboxPolicy, rt.workingDir(), options); err != nil {
@@ -513,7 +513,7 @@ func (s *Server) queueActionLocked(w http.ResponseWriter, rt *runtimeSession, in
 				fail(400, "invalid_payload", err.Error())
 				return
 			}
-			if options, err := normalizeRunOptions(request.Options, rt.workingDir(), rt.agent.KnownTools()); err != nil {
+			if options, err := s.normalizeSessionRunOptions(rt, request.Options, rt.workingDir()); err != nil {
 				fail(400, "invalid_payload", err.Error())
 				return
 			} else if _, err := s.runSandboxPolicy(rt.agent.SandboxPolicy, rt.workingDir(), options); err != nil {

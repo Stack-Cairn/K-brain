@@ -2,12 +2,15 @@ package backend
 
 import (
 	"context"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/Stack-Cairn/K-brain/internal/agent"
 	"github.com/Stack-Cairn/K-brain/internal/protocol"
+	"github.com/Stack-Cairn/K-brain/internal/tools"
 )
 
 // Background work (a background subagent's report, a wait result, a managed process
@@ -190,9 +193,37 @@ func (rt *runtimeSession) noteRunAcceptedLocked(ctx context.Context, in protocol
 	template := wakeTemplate{hookPolicy: in.HookPolicy, hookScopeID: in.HookScopeID, unattended: isUnattendedRun(ctx)}
 	if in.Options != nil {
 		options := *in.Options
+		// The user authorized referenced conversations for this message only;
+		// a wake run is not that message. Goal rounds keep them (continueGoal).
+		options.ReferencedConversations, options.Tools = nil, withoutReadConversationPolicy(in.Options)
 		template.options = &options
 	}
 	w.template = template
+}
+
+// withoutReadConversationPolicy returns options.Tools for a run that no longer
+// carries the referenced conversations: without them ReadConversation does not
+// exist, and a policy naming it would fail normalization (and a wake run would
+// fall back to session defaults). The running run's selection is not modified.
+// Without references a ReadConversation policy belongs to a client tool and is
+// kept.
+func withoutReadConversationPolicy(options *protocol.RunOptions) *protocol.ToolSelection {
+	selection := options.Tools
+	if selection == nil || len(options.ReferencedConversations) == 0 {
+		return selection
+	}
+	_, inPolicies := selection.Policies[tools.ReadConversationToolName]
+	if !inPolicies && !slices.Contains(selection.Enabled, tools.ReadConversationToolName) && !slices.Contains(selection.Disabled, tools.ReadConversationToolName) {
+		return selection
+	}
+	isReadConversation := func(name string) bool { return name == tools.ReadConversationToolName }
+	out := &protocol.ToolSelection{
+		Policies: maps.Clone(selection.Policies),
+		Enabled:  slices.DeleteFunc(slices.Clone(selection.Enabled), isReadConversation),
+		Disabled: slices.DeleteFunc(slices.Clone(selection.Disabled), isReadConversation),
+	}
+	delete(out.Policies, tools.ReadConversationToolName)
+	return out
 }
 
 // holdWakesLocked stops automatic wake runs until the next run started by someone

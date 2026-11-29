@@ -136,6 +136,10 @@ type healthCapabilities struct {
 	// updated: true), and every 409 carries errorCode "import_conflict" with a
 	// reason, or errorCode "session_busy" while a turn runs in the session.
 	HistoryImportPrefixUpdate int `json:"history_import_prefix_update"`
+	// ConversationReferences is 1 where runs accept options.referenced_conversations
+	// and such a run (only that run) gets the read-only ReadConversation tool for
+	// the persisted history of the referenced sessions.
+	ConversationReferences int `json:"conversation_references"`
 }
 
 // healthRunSandboxV1 describes per-run sandboxing (options.sandbox). Clients
@@ -261,6 +265,7 @@ func (s *Server) health() healthResponse {
 			PluginManifestUnknownFields: 1,
 			FilesystemMentionList:       1,
 			HistoryImportPrefixUpdate:   1,
+			ConversationReferences:      1,
 		},
 		HostBridge: s.hostBridge.status(),
 	}
