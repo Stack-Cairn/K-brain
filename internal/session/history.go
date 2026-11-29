@@ -15,15 +15,15 @@ type History struct {
 	next        int
 	pending     map[int]ai.Message
 	compactions []Compaction
-	// generation 是这个 History 最后一次与磁盘同步（加载或保存）时会话的写入计数
-	// （sessionData.Generation）。别处随后改写消息会推进磁盘上的计数，保存时据此拒绝覆盖。
-	// 比的是计数而不是内容：消息写进文件再读出来形状可能变，按内容比会把自己的
+	// stamp 是这个 History 最后一次与磁盘同步（加载或保存）时会话的改写标记
+	// （sessionData.Stamp）。别处随后改写消息会换掉磁盘上的标记，保存时据此拒绝覆盖。
+	// 比的是标记而不是内容：消息写进文件再读出来形状可能变，按内容比会把自己的
 	// 写入当成别处的改写。
-	generation uint64
+	stamp string
 	// tracked 为真表示这个 History 来自磁盘上的会话；零值 History 不参与过期判断。
 	tracked bool
-	// revision 是同步时的记录版本（内容哈希），只在磁盘计数为 0 时使用：
-	// 旧版本写的文件没有计数，旧版本进程改写文件时也会把计数丢掉，
+	// revision 是同步时的记录版本（内容哈希），只在磁盘上没有标记时使用：
+	// 旧版本写的文件没有标记，旧版本进程改写文件时也会把标记丢掉，
 	// 这两种情况下靠内容比对判断消息有没有变。
 	revision string
 	// synced 是最后一次与磁盘同步时的 next：序号小于它的消息磁盘上已有，
@@ -48,21 +48,21 @@ func (h *History) staleAgainst(d *sessionData) bool {
 	if !h.tracked {
 		return false
 	}
-	// 磁盘上没有计数：文件是旧版本写的，或者旧版本进程重写时把计数丢掉了。
+	// 磁盘上没有标记：文件是旧版本写的，或者旧版本进程重写时把标记丢掉了。
 	// 旧版本只改标题、用量这类元数据也会走到这里，所以看消息内容有没有变。
-	if d.Generation == 0 {
+	if d.Stamp == "" {
 		return h.revision != d.revision()
 	}
-	return d.Generation != h.generation
+	return d.Stamp != h.stamp
 }
 
 func (h *History) staleError(d *sessionData) error {
-	return fmt.Errorf("%w (history generation %d, expected %d)", ErrHistoryStale, d.Generation, h.generation)
+	return fmt.Errorf("%w (history stamp %q, expected %q)", ErrHistoryStale, d.Stamp, h.stamp)
 }
 
 // syncedWith 记下 h 与磁盘上的记录 d 一致。
 func (h *History) syncedWith(d *sessionData) {
-	h.tracked, h.generation = true, d.Generation
+	h.tracked, h.stamp = true, d.Stamp
 	// write 刚算过写出内容的记录版本，放在 baseline 里；从磁盘读出的 d 现算。
 	if d.hasBaseline {
 		h.revision = d.baseline
@@ -230,7 +230,7 @@ func (s *Store) saveHistory(id string, h *History, msgs []ai.Message, model, pro
 		clear(h.pending)
 		h.compactions = nil
 		h.synced = h.next
-		// 接着过期记录写入后，内存里的旧消息仍可能与磁盘不同：保留过期的计数，
+		// 接着过期记录写入后，内存里的旧消息仍可能与磁盘不同：保留过期的标记，
 		// 之后的保存继续只走过期路径，下一次运行开始时再从磁盘重新加载。
 		if !rebased {
 			h.syncedWith(written)

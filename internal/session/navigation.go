@@ -88,7 +88,7 @@ func (s *Store) UndoCompaction(id string, initial []ai.Message) (*History, []ai.
 	if err != nil {
 		return nil, nil, err
 	}
-	// 写入推进了计数；h 是在写入前由 d 构造的，这里对齐到写入后的计数。
+	// 写入换了标记；h 是在写入前由 d 构造的，这里对齐到写入后的标记。
 	h.syncedWith(written)
 	return h, msgs, nil
 }

@@ -11,7 +11,7 @@ import (
 )
 
 // legacyMetadataRewrite rewrites the transcript the way a K-brain build that
-// predates history_generation does on SetTitle/SetUsage/SetTodos: same
+// predates history_stamp does on SetTitle/SetUsage/SetTodos: same
 // messages, metadata record without the counter.
 func legacyMetadataRewrite(t *testing.T, store *Store, id string) {
 	t.Helper()
@@ -20,7 +20,7 @@ func legacyMetadataRewrite(t *testing.T, store *Store, id string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data = regexp.MustCompile(`,"history_generation":\d+`).ReplaceAll(data, nil)
+	data = regexp.MustCompile(`,"history_stamp":"[0-9a-f]+"`).ReplaceAll(data, nil)
 	data = regexp.MustCompile(`"title":"[^"]*"`).ReplaceAll(data, []byte(`"title":"renamed by older kn"`))
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)

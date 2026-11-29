@@ -123,7 +123,7 @@ func TestReviewMultiRoundRunSurvivesMetadataWrites(t *testing.T) {
 	}
 }
 
-// An older K-brain build (no history_generation) renames the session while a
+// An older K-brain build (no history_stamp) renames the session while a
 // multi-round turn runs. The turn keeps its messages (stale append path), and
 // the next turn starts from the reloaded transcript without duplicating or
 // dropping messages.
@@ -145,7 +145,7 @@ func TestReviewLegacyRenameDuringRunThenNextRun(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		data = regexp.MustCompile(`,"history_generation":\d+`).ReplaceAll(data, nil)
+		data = regexp.MustCompile(`,"history_stamp":"[0-9a-f]+"`).ReplaceAll(data, nil)
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Error(err)
 		}

@@ -135,9 +135,11 @@ type sessionData struct {
 	Snapshots   map[int]string
 	Schedules   map[int]Schedule
 	Compactions map[int]Compaction
-	// Generation 是消息或压缩记录被改写的次数，随元数据记录保存（见 write）。
-	// 不认识这个字段的旧版本写文件时会把它丢掉，读出来是 0。
-	Generation uint64
+	// Stamp 标记消息与压缩记录的一次改写，随元数据记录保存：每次改写换一个新的
+	// 随机值（见 write），所以两份记录的标记相同就说明其间没有别的改写。
+	// 用随机值而不是递增的计数：不认识这个字段的旧版本写文件时会把它丢掉，
+	// 之后两个进程若各自从头计数，会数到同一个值。丢掉后读出来是空串。
+	Stamp string
 	// baseline 是 readForWrite 读出时的记录版本；write 拿它判断消息有没有被改写。
 	baseline    string
 	hasBaseline bool

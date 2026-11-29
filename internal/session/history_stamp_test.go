@@ -103,9 +103,9 @@ func TestLegacyWriterStalesHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stripped := regexp.MustCompile(`,"history_generation":\d+`).ReplaceAll(data, nil)
+	stripped := regexp.MustCompile(`,"history_stamp":"[0-9a-f]+"`).ReplaceAll(data, nil)
 	if bytes.Equal(stripped, data) {
-		t.Fatal("transcript carries no history_generation")
+		t.Fatal("transcript carries no history_stamp")
 	}
 	if err := os.WriteFile(path, stripped, 0o600); err != nil {
 		t.Fatal(err)
@@ -122,7 +122,7 @@ func TestLegacyWriterStalesHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stripped = regexp.MustCompile(`,"history_generation":\d+`).ReplaceAll(data, nil)
+	stripped = regexp.MustCompile(`,"history_stamp":"[0-9a-f]+"`).ReplaceAll(data, nil)
 	edited := bytes.Replace(stripped, []byte(`"content":"q"`), []byte(`"content":"edited elsewhere"`), 1)
 	if bytes.Equal(edited, data) || bytes.Equal(edited, stripped) {
 		t.Fatal("legacy edit did not change the transcript")
@@ -151,7 +151,7 @@ func TestLegacyFileChangeStalesHistory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		data = regexp.MustCompile(`,"history_generation":\d+`).ReplaceAll(data, nil)
+		data = regexp.MustCompile(`,"history_stamp":"[0-9a-f]+"`).ReplaceAll(data, nil)
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
