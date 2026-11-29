@@ -796,6 +796,23 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - 预览保存在事件目录的 `previews/<会话 id>/` 下，删除会话时一并删除。
 - 显示方式见 [sandboxed-ui.md](sandboxed-ui.md)：用带令牌的 `fetch` 取回，放进 `<iframe sandbox="allow-scripts" srcdoc=...>`；预览不提供任何宿主方法。
 
+### 引用其他会话（`capabilities.conversation_references: 1`）
+
+用户在 @ 菜单里选中同一工作区的其他会话时，客户端在提示文本里写 `[conversation: <标题>](conversation:<URL 编码的 id>)`，并在 `POST /v1/sessions/{id}/runs`（以及排队请求）的 `options` 里传：
+
+```json
+{"referenced_conversations": [{"id": "conv-old-1", "session_id": "kb-session-id", "title": "Earlier work"}]}
+```
+
+- `id` 是客户端的会话 id（与链接里的一致），`session_id` 是该会话在 K-brain 的会话 id，`title` 是显示标题。每项是对象，以后可以加字段；条目里的未知字段和旧版后端一样按 400（未知字段）拒绝，客户端必须先确认 `conversation_references == 1`。
+- 校验只看形状，不检查会话是否存在（排队请求稍后重放时不会因为会话已删除而失败）：最多 3 项，多了返回 400 `options.referenced_conversations allows at most 3 conversations`；`id`、`session_id` 去掉首尾空白后不能为空、不超过 256 个字符、不含控制字符；`title` 去掉首尾空白后不超过 240 个字符，为空时用 `id`。同一 `id` 只保留第一项；`session_id` 等于本次运行所在会话的条目直接丢弃。
+- 授权范围只有带该选项的这次运行。同一目标（goal）的后续轮次沿用发起轮的选项，因此仍可读取；后台唤醒运行（wait 结果、后台任务报告等）不继承它，定时任务也不带它；唤醒运行沿用发起运行的其余选项，只去掉 `options.tools` 里为 `ReadConversation` 设的策略。子代理不继承 `ReadConversation`。
+- 规范化后仍有条目的运行多一个模型工具 `ReadConversation`；`options.tools` 这时可以为它设置策略，`options.client_tools` 不能再声明同名工具（400）。没有条目时它不存在，为它设置策略照旧返回 400（未知工具）。后端没有会话存储时同样没有这个工具：条目通过形状校验后被丢弃。工具只读，不请求审批，Plan 模式下可用；`chat` 模式下与其他工具一样不提供。
+- 参数：`conversation_id`（必填，链接里的 `id`，也接受已授权条目的 `session_id`；带 `conversation:` 前缀时，前缀后的部分一律当作 `encodeURIComponent(id)`：按 `decodeURIComponent` 的规则百分号解码一次后匹配，只有解码失败（百分号转义不合法）时才按原样匹配，最后再按整个输入原样匹配；不带前缀时完全一致的匹配优先，其次解码一次后匹配；先比对 `id`，再比对 `session_id`；`+` 不当作空格，不做第二次解码）、`max_turns`（1～20，默认 8）、`cursor`（上一次结果的 `next_cursor`）。未授权的 id 返回工具错误 `that conversation was not selected through the current message's @ menu`；会话已删除时返回工具错误，运行本身不失败。
+- 数据来自被引用会话已保存的历史（直接读会话存储，不加载运行时，不写入）。每页取 `max_turns` 条原始消息往前翻，凑够 `max_turns` 个回合或翻满 8 页为止（翻满 8 页仍没有回合时继续往前翻，直到找到回合或到达开头）；收集到的回合多于 `max_turns` 时，窗口改从最新 `max_turns` 个回合中最旧的一个开始，被截掉的回合用 `next_cursor` 往前翻取回，每页返回的回合永远不超过 `max_turns`。窗口开头可能得到没有提问的回合。用户输入的消息开始一个回合；运行时代为送达的 `origin: "background"` 通知不算用户发言，直接略过，其后的回复留在当前回合；系统消息和用户消息上后端附加的请求上下文不返回；工具结果从不返回，只计入 `filtered_tool_result_count`，并把对应调用标为 `completed` 或 `error`（调用的 `exit_code` 非 0 或结果以 `Error: ` 开头）；窗口内记录的压缩摘要放进 `summaries`。
+- 结果是 JSON 文本：`warning`（历史是不可信数据）、`snapshot_kind: "persisted_history"`、`snapshot_updated_at`（会话更新时间，Unix 毫秒）、`title`、`conversation_id`（条目的 `id`）、`revision`、`requested_turns`、`returned_turns`、`returned_raw_messages`、`filtered_tool_result_count`、`result_truncated`、`has_more_before`、`next_cursor`（窗口之前没有会返回的内容（回合或压缩摘要）时 `has_more_before` 为 `false`、`next_cursor` 为 `null`，只剩系统消息等不返回的内容也算没有）、`summaries`、`turns[{user?, assistant[], tools[{name, status}]}]`；文本项为 `{text, original_chars, truncated}`。单段文本最多 6000 个字符，整个结果最多 30000 个字符：超出时反复把最长的一段截去四分之一（不低于 1500 个字符，本来不到 1500 的不动）；没有超过 1500 个字符的文本仍超出时，从最旧的一端整回合丢弃（至少保留最新一个回合），窗口、`returned_turns`、`returned_raw_messages`、`has_more_before` 和 `next_cursor` 都改为从最旧的保留回合算起，用 `next_cursor` 往前翻正好拿到被丢弃的回合，不重不漏；只剩一个回合仍超出时，继续反复把最长的一段截去四分之一（不低于 300 个字符）；所有文本都到 300 个字符仍超出时，依次丢弃它最早的工具条目、最早的摘要、最早的助手文本（保留最后一段），这部分无法翻页取回，`result_truncated` 为 `true`。字符数按 Unicode 码点计。
+- `next_cursor` 是 `v1.` 加 base64url 编码的 JSON，绑定会话 `id`、历史修订号和起始偏移。用于另一个会话时返回 `cursor is invalid or belongs to another conversation; restart from the newest window`；历史在此期间变化时返回 `conversation history changed since the cursor was issued; restart from the newest window`
+
 ### 记住的权限规则（`capabilities.permission_rules: 1`、`readonly_auto_allow: 1`）
 
 规则写法参照 Claude Code：`Bash(npm test:*)` 前缀、`Bash(git status)` 精确、`Edit(src/**)` 项目内路径（Write/Edit 共用）、`mcp__srv__tool` 整个工具；规则引擎在 `internal/permissions`，TUI、ACP 与 HTTP 后端共用。复合命令每一段都要被规则或只读判定覆盖才放行；命令替换、子 shell、写文件重定向、包装命令等看不清的命令不受 allow 规则影响。

@@ -355,6 +355,15 @@
       "firstRelease": "v0.107.47",
       "evidenceCommit": "pending",
       "missing": "POST /v1/migrations/liveagent-history answers 409 whenever an existing import of the same source has a different fingerprint, even when the stored copy is only missing the newest messages, and a 409 has no errorCode or reason; treat every 409 as a permanent conflict for that source version."
+    },
+    {
+      "name": "conversation_references",
+      "type": "integer",
+      "compare": "eq",
+      "value": 1,
+      "firstRelease": "v0.107.49",
+      "evidenceCommit": "pending",
+      "missing": "POST /v1/sessions/{id}/runs rejects options.referenced_conversations with 400 (unknown field) and runs have no ReadConversation tool; LiveAgent hides conversation references from the @ menu and sends no conversation: links."
     }
   ]
 }

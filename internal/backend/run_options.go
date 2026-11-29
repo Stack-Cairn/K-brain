@@ -33,6 +33,27 @@ var alwaysKnownTools = map[string]bool{
 }
 
 func normalizeRunOptions(in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
+	return normalizeRunOptionsFor("", in, cwd, available)
+}
+
+// normalizeSessionRunOptions normalizes the options of a run in rt. The run gets
+// ReadConversation exactly when withReadConversationTool registers it, so
+// validation and registration use the same condition.
+func (s *Server) normalizeSessionRunOptions(rt *runtimeSession, in *protocol.RunOptions, cwd string) (protocol.RunOptions, error) {
+	return normalizeRunOptionsWith(rt.id, s.readsReferencedConversations(), in, cwd, rt.agent.KnownTools())
+}
+
+// normalizeRunOptionsFor normalizes the options of a run in session sessionID, which
+// referenced_conversations may not name (such an entry is dropped).
+func normalizeRunOptionsFor(sessionID string, in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
+	return normalizeRunOptionsWith(sessionID, true, in, cwd, available)
+}
+
+// normalizeRunOptionsWith also takes whether the server can read referenced
+// conversations. Where it cannot, the references are checked and then dropped:
+// the run has no ReadConversation tool, so a policy naming it is refused as an
+// unknown tool.
+func normalizeRunOptionsWith(sessionID string, readable bool, in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
 	out := protocol.RunOptions{Mode: "agent", Search: "disabled", ApprovalPolicy: "ask"}
 	if in != nil {
 		out = *in
@@ -113,6 +134,18 @@ func normalizeRunOptions(in *protocol.RunOptions, cwd string, available []tools.
 		if info, err := os.Stat(r.Path); err != nil || !info.IsDir() {
 			return protocol.RunOptions{}, fmt.Errorf("workspace root %q is unavailable", r.Path)
 		}
+	}
+	refs, err := normalizeReferencedConversations(out.ReferencedConversations, sessionID)
+	if err != nil {
+		return protocol.RunOptions{}, err
+	}
+	if !readable {
+		refs = nil
+	}
+	out.ReferencedConversations = refs
+	if len(refs) > 0 {
+		// The run gets ReadConversation: policies may name it and a client tool may not.
+		available = append(append([]tools.Tool(nil), available...), readConversationToolDef())
 	}
 	clientTools, err := normalizeClientTools(out.ClientTools, available)
 	if err != nil {
@@ -276,7 +309,7 @@ var sandboxedCommandTools = map[string]bool{
 }
 
 func runToolGate(options protocol.RunOptions, req tools.GateRequest, rules permissions.Decision, ask func(tools.GateRequest) (tools.GateDecision, string)) (tools.GateDecision, string) {
-	if (options.PlanModeEnabled || options.PermissionMode == permissions.Plan) && req.Tool != "Read" && req.Tool != "Image" && req.Tool != "List" && req.Tool != "Glob" && req.Tool != "Grep" && req.Tool != "ExitPlanMode" && req.Tool != "read" && req.Tool != "lsp" && req.Tool != "question" && req.Tool != "AskUserQuestion" && req.Tool != "todowrite" && req.Tool != tools.WebSearchToolName {
+	if (options.PlanModeEnabled || options.PermissionMode == permissions.Plan) && req.Tool != "Read" && req.Tool != "Image" && req.Tool != "List" && req.Tool != "Glob" && req.Tool != "Grep" && req.Tool != "ExitPlanMode" && req.Tool != "read" && req.Tool != "lsp" && req.Tool != "question" && req.Tool != "AskUserQuestion" && req.Tool != "todowrite" && req.Tool != tools.WebSearchToolName && req.Tool != tools.ReadConversationToolName {
 		return tools.GateReject, "plan mode blocks this tool until ExitPlanMode is approved"
 	}
 	if options.ApprovalPolicy == "deny" {

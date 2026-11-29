@@ -21,6 +21,8 @@ type HistorySnapshot struct {
 	Offsets        []int
 	ActiveMessages []ai.Message
 	Revision       string
+	// Compactions are the session's compaction records in order; Cutoff indexes Messages.
+	Compactions []Compaction
 }
 
 func canonicalList(messages []ai.Message, sessionID string) []ai.Message {
@@ -133,7 +135,7 @@ func (s *Store) HistorySnapshot(id string) (out HistorySnapshot, err error) {
 		for i, msg := range rawActive {
 			active[i].Origin = d.withLegacyNoticeOrigin(msg).Origin
 		}
-		out = HistorySnapshot{Meta: d.Meta, CreatedAt: d.CreatedAt, Messages: messages, Offsets: offsets, ActiveMessages: active, Revision: d.revision()}
+		out = HistorySnapshot{Meta: d.Meta, CreatedAt: d.CreatedAt, Messages: messages, Offsets: offsets, ActiveMessages: active, Revision: d.revision(), Compactions: compactionList(d)}
 		return nil
 	})
 	return
@@ -214,4 +216,13 @@ func (s *Store) MutateHistory(id, messageID, expectedRevision, title string, rep
 		return s.write(d)
 	})
 	return
+}
+
+func compactionList(d *sessionData) []Compaction {
+	keys := sortedKeys(d.Compactions)
+	out := make([]Compaction, 0, len(keys))
+	for _, seq := range keys {
+		out = append(out, d.Compactions[seq])
+	}
+	return out
 }
