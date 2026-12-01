@@ -164,6 +164,8 @@ func summaryProjectionEqual(left, right summaryEntry) bool {
 		left.meta.ForkedFrom == right.meta.ForkedFrom &&
 		left.meta.ForkSeq == right.meta.ForkSeq &&
 		left.meta.TaskID == right.meta.TaskID &&
+		left.meta.ParentSessionID == right.meta.ParentSessionID &&
+		left.meta.Origin == right.meta.Origin &&
 		left.count == right.count &&
 		externalRunEqual(left.external, right.external)
 }

@@ -1,0 +1,170 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+)
+
+// Origin values for Meta.Origin.
+const (
+	OriginUser = "user"
+	// OriginModel is reserved for sessions a model opens; CreateChild does not
+	// accept it yet.
+	OriginModel = "model"
+)
+
+// MaxChildDepth bounds a family to parent, child and grandchild.
+const MaxChildDepth = 3
+
+var (
+	ErrParentNotFound = errors.New("parent session not found")
+	ErrParentHidden   = errors.New("parent session is a subagent session")
+	ErrChildDepth     = fmt.Errorf("child sessions are limited to %d levels", MaxChildDepth)
+	ErrInvalidOrigin  = errors.New("invalid child session origin")
+)
+
+// Depth counts the existing ancestors of id: 0 for a top-level session. The
+// walk stops at a deleted parent, so its children count as top-level again.
+func (s *Store) Depth(id string) (depth int, err error) {
+	err = s.withLock(func() error {
+		var e error
+		depth, e = s.depthLocked(id)
+		return e
+	})
+	return
+}
+
+func (s *Store) depthLocked(id string) (int, error) {
+	meta, err := s.metaLocked(id)
+	if err != nil {
+		return 0, err
+	}
+	depth := 0
+	// seen guards against a hand-edited transcript forming a cycle.
+	seen := map[string]bool{id: true}
+	for parent := meta.ParentSessionID; parent != "" && !seen[parent]; {
+		seen[parent] = true
+		m, err := s.metaLocked(parent)
+		if errors.Is(err, ErrNotFound) {
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+		depth++
+		parent = m.ParentSessionID
+	}
+	return depth, nil
+}
+
+// Meta returns a session's metadata without its messages.
+func (s *Store) Meta(id string) (meta Meta, err error) {
+	err = s.withLock(func() error {
+		var e error
+		meta, e = s.metaLocked(id)
+		return e
+	})
+	return
+}
+
+// metaLocked reads a session's metadata, reusing the summary cache when the
+// transcript is unchanged on disk so list views do not reparse ancestors.
+func (s *Store) metaLocked(id string) (Meta, error) {
+	path := s.TranscriptPath(id)
+	if path == "" {
+		return Meta{}, fmt.Errorf("session %s: %w", id, ErrNotFound)
+	}
+	if s.summaries != nil {
+		if entry, ok := s.summaries.entries[id]; ok && entry.path == path {
+			if info, err := os.Lstat(path); err == nil && info.Size() == entry.size && info.ModTime().Equal(entry.modTime) {
+				return cloneMeta(entry.meta), nil
+			}
+		}
+	}
+	d, err := s.read(id)
+	if err != nil {
+		return Meta{}, err
+	}
+	return d.Meta, nil
+}
+
+// CreateChild creates a session under parentID. An empty cwd inherits the
+// parent's working directory.
+func (s *Store) CreateChild(parentID, origin, cwd, model, provider string) (string, error) {
+	if origin == "" {
+		origin = OriginUser
+	}
+	if origin != OriginUser {
+		return "", ErrInvalidOrigin
+	}
+	var parent Meta
+	err := s.withLock(func() error {
+		meta, err := s.metaLocked(parentID)
+		if errors.Is(err, ErrNotFound) {
+			return ErrParentNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if meta.TaskID != "" {
+			return ErrParentHidden
+		}
+		depth, err := s.depthLocked(parentID)
+		if err != nil {
+			return err
+		}
+		if depth+1 >= MaxChildDepth {
+			return ErrChildDepth
+		}
+		parent = meta
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(cwd) == "" {
+		cwd = parent.CWD
+	}
+	id, err := s.Create(cwd, model, provider)
+	if err != nil {
+		return "", err
+	}
+	if err := s.update(id, func(d *sessionData) error {
+		d.Meta.ParentSessionID, d.Meta.Origin = parentID, origin
+		return nil
+	}); err != nil {
+		_ = s.Delete(id)
+		return "", err
+	}
+	return id, nil
+}
+
+// ChildrenOf lists the direct child sessions of parentID, newest first.
+// Subagent sessions are skipped.
+func (s *Store) ChildrenOf(parentID string) (out []Meta, err error) {
+	if parentID == "" {
+		return nil, nil
+	}
+	err = s.withLock(func() error {
+		if err := s.syncSummariesLocked(context.Background()); err != nil {
+			return err
+		}
+		for _, entry := range s.summaries.entries {
+			if entry.meta.ParentSessionID == parentID && entry.meta.TaskID == "" {
+				out = append(out, cloneMeta(entry.meta))
+			}
+		}
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return
+}

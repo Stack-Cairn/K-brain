@@ -837,9 +837,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "model.model is required")
 		return
 	}
-	id, err := s.store.Create(cwd, in.Model.Model, in.Model.Provider)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	id, cwd, ok := s.createSessionInStore(w, in, cwd)
+	if !ok {
 		return
 	}
 	if len(in.Messages) > 0 {
@@ -937,7 +936,7 @@ func (s *Server) sessionViewLocked(rt *runtimeSession) (protocol.Session, error)
 }
 
 func (s *Server) sessionSnapshotView(rt *runtimeSession, snap session.HistorySnapshot) (protocol.Session, error) {
-	out := protocol.Session{SessionSummary: summary(snap.Meta, len(snap.Messages)), LastSeq: rt.nextSeq, Revision: snap.Revision, Messages: []protocol.Message{}}
+	out := protocol.Session{SessionSummary: s.sessionSummary(snap.Meta, len(snap.Messages)), LastSeq: rt.nextSeq, Revision: snap.Revision, Messages: []protocol.Message{}}
 	out.CreatedAt = snap.CreatedAt
 	if run, busy := s.store.ExternalRun(rt.id); busy {
 		out.ExternalRun = externalRunView(&run)
@@ -970,6 +969,7 @@ func summary(meta session.Meta, count int) protocol.SessionSummary {
 	// Subagent sessions reuse ForkedFrom for their parent; that is not a user-visible branch.
 	if meta.TaskID == "" {
 		out.ForkedFrom, out.ForkSeq = meta.ForkedFrom, meta.ForkSeq
+		out.ParentSessionID, out.Origin = meta.ParentSessionID, meta.Origin
 	}
 	return out
 }
@@ -1565,7 +1565,7 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	progress := &runProgress{started: time.Now(), publish: rt.publish}
 	progress.phase("preparing")
 	rt.mu.Lock()
-	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, options.ClientTools), rt.agent.WorkingDir, options), options))
+	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withSessionReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, options.ClientTools), rt.agent.WorkingDir, options), rt.id, options))
 	rt.mu.Unlock()
 	defer func() {
 		rt.mu.Lock()
@@ -1886,6 +1886,10 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 		previews = newPreviewTracker(s, rt)
 		ctx = agent.WithPromptAddition(ctx, htmlPreviewHint)
 		ev = agent.FanIn(ev, agent.Events{OnText: previews.onText, OnToolStart: previews.onToolStart, OnToolResult: func(id, _ string, result tools.Result) { previews.onToolResult(id, result) }})
+	}
+	// Parent and child sessions are named for this run only, not saved to history.
+	if note := s.familyNote(rt); note != "" {
+		ctx = agent.WithPromptAddition(ctx, note)
 	}
 	if in.ResumeMessageID != "" {
 		// Resuming a prompt whose run was stopped before any reply replaces

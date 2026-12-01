@@ -36,8 +36,8 @@ type sessionHTTPSnapshot struct {
 	timer     *time.Timer
 }
 
-func summaryView(item session.SummaryItem) protocol.SessionSummary {
-	out := summary(item.Meta, item.MessageCount)
+func (s *Server) summaryView(item session.SummaryItem) protocol.SessionSummary {
+	out := s.sessionSummary(item.Meta, item.MessageCount)
 	out.ExternalRun = externalRunView(item.ExternalRun)
 	return out
 }
@@ -141,7 +141,7 @@ func (s *Server) createSessionSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	sessions := make([]protocol.SessionSummary, 0, len(snapshot.Items))
 	for _, item := range snapshot.Items {
-		sessions = append(sessions, summaryView(item))
+		sessions = append(sessions, s.summaryView(item))
 	}
 	workdirs := snapshotWorkdirs(snapshot.Items)
 	encoded, err := json.Marshal(struct {
@@ -318,7 +318,7 @@ func (s *Server) sessionChanges(w http.ResponseWriter, r *http.Request) {
 		listed := change.Kind == "upsert" && archive.Listed(change.Meta, change.MessageCount)
 		item := protocol.SessionChange{ID: change.ID, Revision: strconv.FormatUint(change.Revision, 10), Kind: change.Kind, Listed: listed}
 		if change.Kind == "upsert" {
-			summary := summary(change.Meta, change.MessageCount)
+			summary := s.sessionSummary(change.Meta, change.MessageCount)
 			summary.ExternalRun = externalRunView(change.ExternalRun)
 			item.Session = &summary
 		}

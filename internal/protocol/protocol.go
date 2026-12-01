@@ -89,6 +89,12 @@ type SessionSummary struct {
 	// ForkedFrom names the session this one was branched from; ForkSeq is the last copied message.
 	ForkedFrom string `json:"forked_from,omitempty"`
 	ForkSeq    int    `json:"fork_seq,omitempty"`
+	// ParentSessionID names the parent of a child session and Origin says who
+	// opened it ("user" or "model"); Depth is 0 for a top-level session
+	// (capability child_sessions). Subagent sessions never carry them.
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	Origin          string `json:"origin,omitempty"`
+	Depth           int    `json:"depth,omitempty"`
 	// ExternalRun is set while another process sharing the data root (the kn
 	// terminal UI, kn run, or another backend) is running a turn in this session
 	// (capability session_external_runs). This backend refuses runs and history
@@ -712,6 +718,10 @@ type CreateSessionRequest struct {
 	Model    ModelRef  `json:"model"`
 	Title    string    `json:"title,omitempty"`
 	Messages []Message `json:"messages,omitempty"`
+	// ParentSessionID opens the session as a child of that session; Origin may
+	// only be empty or "user" (capability child_sessions).
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	Origin          string `json:"origin,omitempty"`
 }
 
 type RunOptions struct {

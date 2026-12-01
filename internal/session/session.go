@@ -60,6 +60,10 @@ type Meta struct {
 	// import wrote; a different current revision means the session changed in
 	// K-brain after the import. Empty for imports older than this field.
 	ImportRevision string `json:"import_revision,omitempty"`
+	// ParentSessionID is the parent of a child session; Origin says who opened
+	// it. Both are written at creation and never change.
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	Origin          string `json:"origin,omitempty"` // "user" | "model"
 }
 
 type Task struct {

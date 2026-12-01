@@ -169,7 +169,7 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := protocol.SessionPage{Version: protocol.Version, TotalCount: result.Total, Sessions: []protocol.SessionSummary{}, Epoch: result.Epoch, Revision: strconv.FormatUint(result.Revision, 10)}
 	for i, meta := range result.Sessions {
-		item := summary(meta, result.MessageCounts[i])
+		item := s.sessionSummary(meta, result.MessageCounts[i])
 		if i < len(result.ExternalRuns) {
 			item.ExternalRun = externalRunView(result.ExternalRuns[i])
 		}

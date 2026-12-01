@@ -37,23 +37,25 @@ func normalizeRunOptions(in *protocol.RunOptions, cwd string, available []tools.
 }
 
 // normalizeSessionRunOptions normalizes the options of a run in rt. The run gets
-// ReadConversation exactly when withReadConversationTool registers it, so
+// ReadConversation exactly when withSessionReadConversationTool registers it, so
 // validation and registration use the same condition.
 func (s *Server) normalizeSessionRunOptions(rt *runtimeSession, in *protocol.RunOptions, cwd string) (protocol.RunOptions, error) {
-	return normalizeRunOptionsWith(rt.id, s.readsReferencedConversations(), in, cwd, rt.agent.KnownTools())
+	readable := s.readsReferencedConversations()
+	return normalizeRunOptionsWith(rt.id, readable, readable && s.hasConversationFamily(rt.id), in, cwd, rt.agent.KnownTools())
 }
 
 // normalizeRunOptionsFor normalizes the options of a run in session sessionID, which
 // referenced_conversations may not name (such an entry is dropped).
 func normalizeRunOptionsFor(sessionID string, in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
-	return normalizeRunOptionsWith(sessionID, true, in, cwd, available)
+	return normalizeRunOptionsWith(sessionID, true, false, in, cwd, available)
 }
 
 // normalizeRunOptionsWith also takes whether the server can read referenced
 // conversations. Where it cannot, the references are checked and then dropped:
 // the run has no ReadConversation tool, so a policy naming it is refused as an
-// unknown tool.
-func normalizeRunOptionsWith(sessionID string, readable bool, in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
+// unknown tool. family reports that the session has a parent or child session,
+// which also gives the run ReadConversation.
+func normalizeRunOptionsWith(sessionID string, readable, family bool, in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
 	out := protocol.RunOptions{Mode: "agent", Search: "disabled", ApprovalPolicy: "ask"}
 	if in != nil {
 		out = *in
@@ -143,7 +145,7 @@ func normalizeRunOptionsWith(sessionID string, readable bool, in *protocol.RunOp
 		refs = nil
 	}
 	out.ReferencedConversations = refs
-	if len(refs) > 0 {
+	if len(refs) > 0 || family {
 		// The run gets ReadConversation: policies may name it and a client tool may not.
 		available = append(append([]tools.Tool(nil), available...), readConversationToolDef())
 	}

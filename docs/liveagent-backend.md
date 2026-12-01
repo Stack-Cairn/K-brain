@@ -46,6 +46,7 @@ VITE_KBRAIN_TOKEN=<backend-token>
 | 工具结果 | `tools.Result` | `{id,name,output,failed,cancelled}`，可选 `exit_code`/`timed_out`/`duration_ms` | `ToolResultMessage` |
 | 权限 | `tools.GateRequest` | `permission_id`, `tool`, `command`, `options`, `scope`, `tool_call_id`，可选 `preview` | 集中审批栏 |
 | 子代理 | `agent.BackgroundTask` | `Subagent` | 状态与报告工具轨迹 |
+| 子会话 | `session.Meta.ParentSessionID` / `Origin` | 会话摘要的 `parent_session_id`、`origin`、`depth` | 侧边栏里嵌套在父会话下面 |
 | 流顺序 | durable event journal | 单会话单调递增 `seq` | 去重与续传游标 |
 | 用量 | `ai.Usage` | input/output/cache token 计数 | assistant usage |
 
@@ -70,7 +71,7 @@ VITE_KBRAIN_TOKEN=<backend-token>
 | POST | `/v1/mcp/search` | ToolSearch 语义的动态工具目录检索 |
 | POST | `/v1/mcp/tools/call` | 通过 Go manager 执行 MCP tool call；`ask` 策略先返回 `approval_required`，见下文“MCP 配置与运行选择” |
 | POST | `/v1/text/generate` | 无状态辅助文本生成；canonical `messages` 仅允许文本与 system/developer/user/assistant，后端不转发 tools |
-| GET / POST | `/v1/sessions` | 列出 / 创建会话；列表的 `archived=exclude|include|only` 见下文，`capabilities.session_archive` 表示支持 |
+| GET / POST | `/v1/sessions` | 列出 / 创建会话；列表的 `archived=exclude|include|only` 见下文，`capabilities.session_archive` 表示支持；创建时可带 `parent_session_id` 开子会话，见下文“子会话”，`capabilities.child_sessions` 表示支持 |
 | POST | `/v1/sessions/exists` | 传 `{"ids":[...]}`（最多 5000 个），返回 `{"existing":[...]}`；只看文件是否存在、不读会话内容，`capabilities.session_exists` 表示支持 |
 | POST | `/v1/sessions/snapshots` | 建立 60 秒不可变会话摘要快照，返回 epoch、revision、token、总数和 workdirs；可带 `archived` |
 | GET / DELETE | `/v1/sessions/snapshots/{token}` | 按 `offset` / `limit`（最多 500）读取或释放快照；过期或不可续传返回 410 |
@@ -812,6 +813,23 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - 数据来自被引用会话已保存的历史（直接读会话存储，不加载运行时，不写入）。每页取 `max_turns` 条原始消息往前翻，凑够 `max_turns` 个回合或翻满 8 页为止（翻满 8 页仍没有回合时继续往前翻，直到找到回合或到达开头）；收集到的回合多于 `max_turns` 时，窗口改从最新 `max_turns` 个回合中最旧的一个开始，被截掉的回合用 `next_cursor` 往前翻取回，每页返回的回合永远不超过 `max_turns`。窗口开头可能得到没有提问的回合。用户输入的消息开始一个回合；运行时代为送达的 `origin: "background"` 通知不算用户发言，直接略过，其后的回复留在当前回合；系统消息和用户消息上后端附加的请求上下文不返回；工具结果从不返回，只计入 `filtered_tool_result_count`，并把对应调用标为 `completed` 或 `error`（调用的 `exit_code` 非 0 或结果以 `Error: ` 开头）；窗口内记录的压缩摘要放进 `summaries`。
 - 结果是 JSON 文本：`warning`（历史是不可信数据）、`snapshot_kind: "persisted_history"`、`snapshot_updated_at`（会话更新时间，Unix 毫秒）、`title`、`conversation_id`（条目的 `id`）、`revision`、`requested_turns`、`returned_turns`、`returned_raw_messages`、`filtered_tool_result_count`、`result_truncated`、`has_more_before`、`next_cursor`（窗口之前没有会返回的内容（回合或压缩摘要）时 `has_more_before` 为 `false`、`next_cursor` 为 `null`，只剩系统消息等不返回的内容也算没有）、`summaries`、`turns[{user?, assistant[], tools[{name, status}]}]`；文本项为 `{text, original_chars, truncated}`。单段文本最多 6000 个字符，整个结果最多 30000 个字符：超出时反复把最长的一段截去四分之一（不低于 1500 个字符，本来不到 1500 的不动）；没有超过 1500 个字符的文本仍超出时，从最旧的一端整回合丢弃（至少保留最新一个回合），窗口、`returned_turns`、`returned_raw_messages`、`has_more_before` 和 `next_cursor` 都改为从最旧的保留回合算起，用 `next_cursor` 往前翻正好拿到被丢弃的回合，不重不漏；只剩一个回合仍超出时，继续反复把最长的一段截去四分之一（不低于 300 个字符）；所有文本都到 300 个字符仍超出时，依次丢弃它最早的工具条目、最早的摘要、最早的助手文本（保留最后一段），这部分无法翻页取回，`result_truncated` 为 `true`。字符数按 Unicode 码点计。
 - `next_cursor` 是 `v1.` 加 base64url 编码的 JSON，绑定会话 `id`、历史修订号和起始偏移。用于另一个会话时返回 `cursor is invalid or belongs to another conversation; restart from the newest window`；历史在此期间变化时返回 `conversation history changed since the cursor was issued; restart from the newest window`
+
+### 子会话（`capabilities.child_sessions: 1`）
+
+`POST /v1/sessions` 可带 `parent_session_id` 与 `origin`，把新会话建成该会话的子会话：
+
+```json
+{"model": {"provider": "openai", "model": "gpt-5"}, "parent_session_id": "kb-parent-id", "origin": "user"}
+```
+
+- `origin` 只接受空或 `"user"`，空按 `"user"`；其它值（包括保留给模型开会话的 `"model"`）返回 400。不带 `parent_session_id` 时 `origin` 不起作用，行为和没有这项能力时一样。
+- 不带 `cwd` 时子会话沿用父会话的工作目录。
+- 父会话不存在返回 404；父会话是子代理会话返回 400；最多 3 层（父、子、孙），在第 3 层的会话下再开返回 409。
+- `parent_session_id` 与 `origin` 在创建时写入，之后不改。删除父会话不级联删除子会话，子会话的 `parent_session_id` 留着；层数只数仍存在的祖先，所以父会话被删后，子会话按顶层算。分支（branch/fork）出来的会话不带这两个字段。
+- 会话摘要（列表、快照、变化流）和 `GET /v1/sessions/{id}` 带 `parent_session_id`、`origin`、`depth`（顶层为 0，省略）；子代理会话不带。
+- 父子会话之间不经 @ 引用就能用 `ReadConversation` 互读：当前会话有父会话或有子会话时，每次运行都有这个工具（`options.tools` 可以为它设策略，`options.client_tools` 不能声明同名工具），`conversation_id` 传父会话或直接子会话的 K-brain 会话 id。放行按工具执行时的父子关系判断，不占 `referenced_conversations` 的 3 项上限；后台唤醒运行去掉显式引用后，父子放行仍然有效。父会话已删除时返回“会话已不可用”的工具错误。
+- 每次运行开始时，后端在系统上下文里追加一段说明：父会话的标题与 id，以及最多 20 个子会话（按更新时间从新到旧）的标题与 id。这段文字只影响本次运行，不写进历史。
+- `/v1/commands` 的内置动作多了 `child`（开子会话），由客户端处理。
 
 ### 记住的权限规则（`capabilities.permission_rules: 1`、`readonly_auto_allow: 1`）
 

@@ -140,6 +140,11 @@ type healthCapabilities struct {
 	// and such a run (only that run) gets the read-only ReadConversation tool for
 	// the persisted history of the referenced sessions.
 	ConversationReferences int `json:"conversation_references"`
+	// ChildSessions is 1 where POST /v1/sessions accepts parent_session_id and
+	// origin "user", session summaries carry parent_session_id, origin and depth,
+	// and runs in a parent or child session may read each other with
+	// ReadConversation without explicit references.
+	ChildSessions int `json:"child_sessions"`
 }
 
 // healthRunSandboxV1 describes per-run sandboxing (options.sandbox). Clients
@@ -266,6 +271,7 @@ func (s *Server) health() healthResponse {
 			FilesystemMentionList:       1,
 			HistoryImportPrefixUpdate:   1,
 			ConversationReferences:      1,
+			ChildSessions:               1,
 		},
 		HostBridge: s.hostBridge.status(),
 	}
