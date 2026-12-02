@@ -1616,7 +1616,16 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	}
 	message.Content = append(message.Content, in.Content...)
 	converted, _ := message.ToAIMessage()
-	reviewer := s.newRunReviewer(ctx, rt, in.Prompt, options.PermissionMode, options.ReviewScope, options.Reasoning)
+	intent := in.Prompt
+	if isChildReportRun(ctx) {
+		// The prompt is the children's own output, never the user's intent.
+		intent = childReportRunIntent
+	}
+	reviewer := s.newRunReviewer(ctx, rt, intent, options.PermissionMode, options.ReviewScope, options.Reasoning)
+	if isChildReportRun(ctx) {
+		// Child output is in context from the start: no action is AI-approved.
+		reviewer.Taint()
+	}
 	// Loop and cron workers rebuild rt.agent under rt.mu; read it the same way.
 	rt.mu.Lock()
 	workingDir := rt.agent.WorkingDir
@@ -1926,7 +1935,10 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	}}
 	ev = agent.FanIn(rt.recorder.Events(), ev, agent.Events{AtToolBoundary: func() {
 		// Reports from child sessions join the turn before its next request.
-		s.foldChildReports(rt, carried)
+		if s.foldChildReports(rt, carried) {
+			// Untrusted child output is now in context: later actions need a person.
+			reviewer.Taint()
+		}
 		rt.saveRunStep()
 	}})
 	var previews *previewTracker
@@ -1958,7 +1970,10 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	} else {
 		// Reports waiting for this session come before the run's own message;
 		// a resumed run keeps its message last and takes them later.
-		s.foldChildReports(rt, carried)
+		if s.foldChildReports(rt, carried) {
+			// Same as at a tool boundary: child output is in context.
+			reviewer.Taint()
+		}
 		turnCtx := ctx
 		if runtimePromptRun(ctx) {
 			turnCtx = agent.WithBackgroundNotice(ctx)

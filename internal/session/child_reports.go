@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -141,6 +142,33 @@ func readChildReports(path string) ([]ChildReport, error) {
 	return doc.Reports, nil
 }
 
+// readChildReportsForWrite is readChildReports for a path about to be
+// rewritten: a corrupt file is moved aside (child_reports.json.corrupt-<time>)
+// and the queue starts empty, so one bad file does not lose every later report.
+func readChildReportsForWrite(path string) ([]ChildReport, error) {
+	reports, err := readChildReports(path)
+	if !errors.Is(err, ErrChildReportsCorrupt) {
+		return reports, err
+	}
+	aside := path + ".corrupt-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+	if err := os.Rename(path, aside); err != nil {
+		return nil, fmt.Errorf("move aside corrupt %s: %w", path, err)
+	}
+	log.Printf("session: %s is corrupt; moved to %s, reports start empty", path, aside)
+	return nil, nil
+}
+
+// readChildReportsForView is readChildReports for readers that only show or
+// route reports: a corrupt file reads as empty (and is logged).
+func readChildReportsForView(path string) ([]ChildReport, error) {
+	reports, err := readChildReports(path)
+	if errors.Is(err, ErrChildReportsCorrupt) {
+		log.Printf("session: %s is corrupt; read as empty", path)
+		return nil, nil
+	}
+	return reports, err
+}
+
 // writeChildReports replaces the file through a temporary file and a rename,
 // as transcripts are written; no reports removes it.
 func writeChildReports(path string, reports []ChildReport) error {
@@ -197,10 +225,31 @@ func mergeChildReport(reports []ChildReport, r ChildReport) []ChildReport {
 	}
 	reports = append(reports, r)
 	sortChildReports(reports)
-	if extra := len(reports) - maxPendingChildReports; extra > 0 {
-		reports = append([]ChildReport(nil), reports[extra:]...)
+	return boundChildReports(reports)
+}
+
+// boundChildReports drops the oldest reports beyond maxPendingChildReports:
+// plain reports first, delegated task reports only when nothing else is left.
+func boundChildReports(reports []ChildReport) []ChildReport {
+	extra := len(reports) - maxPendingChildReports
+	if extra <= 0 {
+		return reports
 	}
-	return reports
+	kept := make([]ChildReport, 0, maxPendingChildReports)
+	for _, r := range reports {
+		if extra > 0 && !r.Delegated {
+			extra--
+			continue
+		}
+		kept = append(kept, r)
+	}
+	if extra > 0 {
+		for _, r := range kept[:extra] {
+			log.Printf("session: child reports bound drops the delegated report of %s", r.ChildID)
+		}
+		kept = append([]ChildReport(nil), kept[extra:]...)
+	}
+	return kept
 }
 
 // PutChildReport queues r for parentID, replacing an older report of the
@@ -238,7 +287,15 @@ func (s *Store) ReportChildRun(parentID string, r ChildReport, delegationRequest
 		if err != nil {
 			return err
 		}
-		reports, err := readChildReports(path)
+		if delegationRequestID != "" {
+			// The task's report was already queued once (perhaps by another
+			// process): queue nothing, it must not reach the parent twice.
+			if child, err := s.metaLocked(r.ChildID); err == nil && child.Delegation != nil &&
+				child.Delegation.ClientRequestID == delegationRequestID && child.Delegation.State == DelegationReported {
+				return nil
+			}
+		}
+		reports, err := readChildReportsForWrite(path)
 		if err != nil {
 			return err
 		}
@@ -282,7 +339,7 @@ func (s *Store) PendingChildReports(parentID string) (out []ChildReport, err err
 		if err != nil {
 			return err
 		}
-		out, err = readChildReports(path)
+		out, err = readChildReportsForView(path)
 		return err
 	})
 	return
@@ -296,7 +353,7 @@ func (s *Store) TakeChildReports(parentID string, limit int) (out []ChildReport,
 		if err != nil {
 			return err
 		}
-		reports, err := readChildReports(path)
+		reports, err := readChildReportsForWrite(path)
 		if err != nil || len(reports) == 0 {
 			return err
 		}
@@ -326,7 +383,7 @@ func (s *Store) RemoveChildReports(parentID string, delivered []ChildReport) (re
 		if err != nil {
 			return err
 		}
-		reports, err := readChildReports(path)
+		reports, err := readChildReportsForWrite(path)
 		if err != nil {
 			return err
 		}
@@ -420,7 +477,7 @@ func childReportsPathOf(transcript string) string {
 // pendingChildReportRefs reads the refs a summary shows; an unreadable file
 // shows none.
 func pendingChildReportRefs(transcript string) []ai.ChildReportRef {
-	reports, err := readChildReports(childReportsPathOf(transcript))
+	reports, err := readChildReportsForView(childReportsPathOf(transcript))
 	if err != nil {
 		return nil
 	}

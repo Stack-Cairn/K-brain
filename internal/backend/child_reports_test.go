@@ -885,7 +885,11 @@ func TestChildReportRunAppliesDenyRulesAndAsksUser(t *testing.T) {
 	})
 }
 
-func TestChildReportDeliveredAfterRestart(t *testing.T) {
+// A report left queued across a restart waits: loading the parent starts no
+// run (only a process that saw the delegated run end starts one, since the
+// parent's stored options may be long out of date). The user's next run in the
+// parent carries it.
+func TestChildReportWaitsAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	store, err := session.Open(dir)
 	if err != nil {
@@ -902,7 +906,6 @@ func TestChildReportDeliveredAfterRestart(t *testing.T) {
 	putDelegatedReport(t, store, parentID, "Before restart")
 	store.Close()
 
-	// A new backend learns of the report when the parent is loaded.
 	reopened, err := session.Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -914,13 +917,26 @@ func TestChildReportDeliveredAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend.releaseRuntime(rt)
-	waitUntil(t, "the report run", func() bool { return len(childReportRunIDs(backend.Server, parentID)) == 1 })
+	settle(t, backend.Server)
+	if ids := childReportRunIDs(backend.Server, parentID); len(ids) != 0 {
+		t.Fatalf("loading the parent started %v", ids)
+	}
+	if len(pendingReports(t, reopened, parentID)) != 1 {
+		t.Fatal("report not kept queued")
+	}
+	accepted := runRequest(t, backend.base, parentID, "user-after-restart", "next")
+	waitForRunTerminal(t, backend.base, parentID, accepted.RunID)
 	settle(t, backend.Server)
 	if len(pendingReports(t, reopened, parentID)) != 0 {
-		t.Fatal("report left queued")
+		t.Fatal("report left queued after the user's run")
+	}
+	if notices := storedReportNotices(t, reopened, parentID); len(notices) != 1 || !strings.Contains(notices[0].Content, "Before restart done") {
+		t.Fatalf("stored notices = %+v", notices)
 	}
 }
 
+// A finished delegation whose report was never queued (a crash at the run's
+// end) is reported when its child loads.
 func TestFinishedDelegationReissuedWhenChildLoads(t *testing.T) {
 	store := openReferenceTestStore(t)
 	parentID, err := store.Create(t.TempDir(), "fixture-model", "fixture")
@@ -960,14 +976,21 @@ func TestFinishedDelegationReissuedWhenChildLoads(t *testing.T) {
 	} else {
 		backend.releaseRuntime(rt)
 	}
-	waitUntil(t, "the report run", func() bool { return len(childReportRunIDs(backend.Server, parentID)) == 1 })
 	settle(t, backend.Server)
 	if meta, _ := store.Meta(childID); meta.Delegation.State != session.DelegationReported {
 		t.Fatalf("delegation = %+v", meta.Delegation)
 	}
-	users := journalUserMessages(t, backend.Server, parentID)
-	if last := users[len(users)-1]; !strings.Contains(last.Content[0].Text, "finished before the crash") {
-		t.Fatalf("report = %+v", last)
+	// The recovered report only waits: the run may have ended long ago, so it
+	// starts nothing in the parent, now or when another report is delivered.
+	if ids := childReportRunIDs(backend.Server, parentID); len(ids) != 0 {
+		t.Fatalf("a recovered report started %v", ids)
+	}
+	pending := pendingReports(t, store, parentID)
+	if len(pending) != 1 || pending[0].Delegated || !strings.Contains(pending[0].Text, "finished before the crash") {
+		t.Fatalf("pending = %+v", pending)
+	}
+	if ref := backend.deliverChildReports(parentID); ref != nil {
+		t.Fatalf("delivery started %+v for a recovered report", ref)
 	}
 }
 

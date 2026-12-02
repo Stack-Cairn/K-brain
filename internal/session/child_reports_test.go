@@ -349,18 +349,18 @@ func TestChildReportsHeldFlag(t *testing.T) {
 	}
 }
 
-func TestCorruptChildReportsFileIsAnError(t *testing.T) {
+// A corrupt child_reports.json used to be an error on every read and write,
+// which silently dropped every later report of the parent. Now readers see an
+// empty queue, and the next write moves the file aside and starts over.
+func TestCorruptChildReportsFileIsMovedAside(t *testing.T) {
 	st := openChildTestStore(t)
 	parent, child := childReportFamily(t, st)
 	path := filepath.Join(filepath.Dir(st.TranscriptPath(parent)), childReportsFileName)
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.PendingChildReports(parent); !errors.Is(err, ErrChildReportsCorrupt) {
-		t.Fatalf("pending err = %v", err)
-	}
-	if err := st.PutChildReport(parent, report(child, ChildReportCompleted, "", false, time.Now())); !errors.Is(err, ErrChildReportsCorrupt) {
-		t.Fatalf("put err = %v", err)
+	if pending, err := st.PendingChildReports(parent); err != nil || len(pending) != 0 {
+		t.Fatalf("pending = %+v, %v", pending, err)
 	}
 	// The listing still works and shows nothing pending.
 	page, err := st.ListPage(context.Background(), PageOptions{Limit: 10})
@@ -371,5 +371,18 @@ func TestCorruptChildReportsFileIsAnError(t *testing.T) {
 		if len(meta.PendingChildReports) != 0 {
 			t.Fatalf("corrupt file listed %+v", meta.PendingChildReports)
 		}
+	}
+	if err := st.PutChildReport(parent, report(child, ChildReportCompleted, "", false, time.Now())); err != nil {
+		t.Fatalf("put err = %v", err)
+	}
+	aside, _ := filepath.Glob(path + ".corrupt-*")
+	if len(aside) != 1 {
+		t.Fatalf("corrupt file not moved aside: %v", aside)
+	}
+	if data, err := os.ReadFile(aside[0]); err != nil || string(data) != "{not json" {
+		t.Fatalf("moved file = %q, %v", data, err)
+	}
+	if pending, err := st.PendingChildReports(parent); err != nil || len(pending) != 1 {
+		t.Fatalf("pending after put = %+v, %v", pending, err)
 	}
 }

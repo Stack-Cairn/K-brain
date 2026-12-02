@@ -66,6 +66,19 @@ func pollTarget(tool string, args json.RawMessage) string {
 func NewRun(mode, intent string, reviewer *Reviewer, publish func(string, string, Report, bool)) *RunReviewer {
 	return &RunReviewer{Mode: mode, intent: intent, reviewer: reviewer, publish: publish}
 }
+
+// Taint marks the run's context as holding unreviewed untrusted text, as a
+// failed tool output review does: every later action needs a person. Safe on
+// a nil reviewer.
+func (r *RunReviewer) Taint() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.outputRisk = true
+	r.mu.Unlock()
+}
+
 func (r *RunReviewer) RequiresManual(ctx context.Context) bool {
 	report, ok := ctx.Value(ActionReportKey{}).(Report)
 	return r.Mode == "auto" && ok && !report.Safe()
