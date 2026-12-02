@@ -123,14 +123,16 @@ type SessionActiveRun struct {
 // Initiation is "instructed" (the user asked for it) or "suggested" (the user
 // approved the model's suggestion); State is "running" until the delegated run
 // ends, then "finished". A stored "running" with no run serving it (the
-// process that ran it is gone) reads as "interrupted".
+// process that ran it is gone) reads as "interrupted" once it is older than
+// two minutes. StartedAt is when the child was created; older sessions lack it.
 type SessionDelegation struct {
-	Initiation       string `json:"initiation"`
-	Reason           string `json:"reason,omitempty"`
-	State            string `json:"state"`
-	ParentRunID      string `json:"parent_run_id"`
-	ParentToolCallID string `json:"parent_tool_call_id,omitempty"`
-	ClientRequestID  string `json:"client_request_id"`
+	Initiation       string    `json:"initiation"`
+	Reason           string    `json:"reason,omitempty"`
+	State            string    `json:"state"`
+	ParentRunID      string    `json:"parent_run_id"`
+	ParentToolCallID string    `json:"parent_tool_call_id,omitempty"`
+	ClientRequestID  string    `json:"client_request_id"`
+	StartedAt        time.Time `json:"started_at,omitzero"`
 }
 
 // SessionExternalRun describes a turn running in another process.

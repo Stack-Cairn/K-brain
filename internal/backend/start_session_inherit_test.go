@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Stack-Cairn/K-brain/internal/agent"
 	"github.com/Stack-Cairn/K-brain/internal/ai"
@@ -350,14 +350,14 @@ func TestStartSessionCloseRaceLeavesNoRunningDelegation(t *testing.T) {
 
 // A stored running delegation with no run in this backend (the process that
 // ran it is gone) reads as interrupted, never as running or finished, in the
-// session view and the list.
+// session view and the list. It was created before the start grace period.
 func TestStaleRunningDelegationReadsInterrupted(t *testing.T) {
 	backend, store, base := childSessionFixture(t, &scriptedClient{response: "ok"})
 	parent := createTestSession(t, base)
 	childID, err := store.CreateChildWith(parent.ID, session.OriginModel, "", "fixture-model", "fixture", func(meta *session.Meta) {
 		meta.Title = "t"
 		meta.Delegation = &session.Delegation{Brief: "b", Initiation: startSessionInstructed, ParentRunID: "run-x",
-			ClientRequestID: delegatedRequestID(meta.ID), State: session.DelegationRunning}
+			ClientRequestID: delegatedRequestID(meta.ID), State: session.DelegationRunning, StartedAt: time.Now().Add(-2 * delegationStartGrace)}
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -379,15 +379,19 @@ func TestStaleRunningDelegationReadsInterrupted(t *testing.T) {
 	}
 }
 
-// A backend that starts over a store with a delegation left running rewrites
-// it as interrupted on disk when sessions are first listed.
+// A backend that starts over a store with a delegation left running (older
+// than the start grace period) lists it as interrupted. The stored state is
+// not rewritten any more: another backend on the same data directory may be
+// starting that run, and its run settles the stored state when it ends.
+// Clients see the interrupted state in every summary, which is what this test
+// protects.
 func TestStartRewritesStaleRunningDelegation(t *testing.T) {
 	_, store, base := childSessionFixture(t, &scriptedClient{response: "ok"})
 	parent := createTestSession(t, base)
 	childID, err := store.CreateChildWith(parent.ID, session.OriginModel, "", "fixture-model", "fixture", func(meta *session.Meta) {
 		meta.Title = "t"
 		meta.Delegation = &session.Delegation{Brief: "b", Initiation: startSessionInstructed, ParentRunID: "run-x",
-			ClientRequestID: delegatedRequestID(meta.ID), State: session.DelegationRunning}
+			ClientRequestID: delegatedRequestID(meta.ID), State: session.DelegationRunning, StartedAt: time.Now().Add(-2 * delegationStartGrace)}
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -400,13 +404,16 @@ func TestStartRewritesStaleRunningDelegation(t *testing.T) {
 	}
 	server := httptest.NewServer(restarted)
 	t.Cleanup(func() { restarted.Close(); server.Close() })
-	resp, err := http.Get(server.URL + "/v1/sessions")
-	if err != nil {
-		t.Fatal(err)
+	var page protocol.SessionPage
+	getJSON(t, server.URL+"/v1/sessions", &page)
+	// An empty child is not listed; when it is, it must not read running.
+	for _, item := range page.Sessions {
+		if item.ID == childID && (item.Delegation == nil || item.Delegation.State != session.DelegationInterrupted) {
+			t.Fatalf("restarted backend lists delegation %+v, want interrupted", item.Delegation)
+		}
 	}
-	resp.Body.Close()
-	waitUntil(t, "stale delegation rewritten", func() bool {
-		meta, err := store.Meta(childID)
-		return err == nil && meta.Delegation != nil && meta.Delegation.State == session.DelegationInterrupted
-	})
+	view := getSession(t, server.URL, childID)
+	if view.Delegation == nil || view.Delegation.State != session.DelegationInterrupted {
+		t.Fatalf("restarted backend serves delegation %+v, want interrupted", view.Delegation)
+	}
 }

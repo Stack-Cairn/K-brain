@@ -150,7 +150,8 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 	// Normalize after model selection so model-specific tools and MCP filters are current.
 	options, err := s.normalizeSessionRunOptions(rt, in.Options, rt.agent.WorkingDir)
 	if err != nil {
-		return fail(400, err.Error())
+		// Kept as is: wake runs look for unavailableToolError.
+		return protocol.RunAccepted{}, http.StatusBadRequest, err
 	}
 	in.Options = &options
 	runPolicy, err := s.runSandboxPolicy(rt.agent.SandboxPolicy, rt.agent.WorkingDir, options)

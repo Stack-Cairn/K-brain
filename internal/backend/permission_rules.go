@@ -86,9 +86,13 @@ func (s *Server) ancestorDenyRules(sessionID string) (permissions.RuleSet, error
 		return out, nil
 	}
 	meta, err := s.store.Meta(sessionID)
-	if err != nil {
+	if errors.Is(err, session.ErrNotFound) {
 		// The session's own rules decide; an unknown session has no parents.
 		return out, nil
+	}
+	if err != nil {
+		// Its parents are unknown, so their denies cannot be checked.
+		return out, err
 	}
 	seen := map[string]bool{sessionID: true}
 	var errs []error

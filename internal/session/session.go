@@ -91,6 +91,8 @@ type Delegation struct {
 	// ClientRequestID is the request id of the delegated run.
 	ClientRequestID string `json:"client_request_id"`
 	State           string `json:"state"` // DelegationRunning | DelegationFinished | DelegationInterrupted
+	// StartedAt is when the child was created. Older files lack it.
+	StartedAt time.Time `json:"started_at,omitzero"`
 }
 
 // LastRunOptions are the request settings of a run, without the parts that

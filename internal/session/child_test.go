@@ -99,6 +99,30 @@ func TestFinishDelegationOnlyForItsRun(t *testing.T) {
 	}
 }
 
+// A delegation another backend wrote as interrupted while its run was starting
+// becomes finished when that run ends; another run's id still leaves it.
+func TestFinishDelegationSettlesInterrupted(t *testing.T) {
+	st := openChildTestStore(t)
+	parent, _ := st.Create("/w", "m", "p")
+	started := time.Now().UTC().Truncate(time.Second)
+	id, err := st.CreateChildWith(parent, OriginModel, "", "m", "p", func(meta *Meta) {
+		meta.Delegation = &Delegation{Brief: "b", Initiation: "suggested", ClientRequestID: "child-task", State: DelegationInterrupted, StartedAt: started}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := st.FinishDelegation(id, "another-run"); err != nil || changed {
+		t.Fatalf("finish with another run = %v, %v", changed, err)
+	}
+	if changed, err := st.FinishDelegation(id, "child-task"); err != nil || !changed {
+		t.Fatalf("finish = %v, %v", changed, err)
+	}
+	meta, _ := st.Meta(id)
+	if meta.Delegation.State != DelegationFinished || !meta.Delegation.StartedAt.Equal(started) {
+		t.Fatalf("delegation = %+v", meta.Delegation)
+	}
+}
+
 func TestSetLastRunSkipsEqualWrites(t *testing.T) {
 	st := openChildTestStore(t)
 	id, _ := st.Create("/w", "m", "p")

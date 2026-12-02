@@ -34,6 +34,14 @@ var alwaysKnownTools = map[string]bool{
 	StartSessionToolName: true,
 }
 
+// unavailableToolError is the normalization error for a tool selection entry
+// naming a tool the run does not have.
+type unavailableToolError struct{ name string }
+
+func (e *unavailableToolError) Error() string {
+	return fmt.Sprintf("options.tools references unavailable tool %q", e.name)
+}
+
 func normalizeRunOptions(in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
 	return normalizeRunOptionsFor("", in, cwd, available)
 }
@@ -182,7 +190,7 @@ func normalizeRunOptionsWith(sessionID string, readable, family bool, in *protoc
 			}
 			seen[name] = true
 			if !alwaysKnownTools[name] && !slices.ContainsFunc(available, func(t tools.Tool) bool { return t.Def.Function.Name == name }) {
-				return fmt.Errorf("options.tools references unavailable tool %q", name)
+				return &unavailableToolError{name: name}
 			}
 			return nil
 		}

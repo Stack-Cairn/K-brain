@@ -194,57 +194,34 @@ func lastRunEqual(left, right *LastRunOptions) bool {
 }
 
 // FinishDelegation marks the delegation of id finished when clientRequestID
-// is its delegated run and it is still running. It reports whether it wrote.
+// is its delegated run. A delegation an older backend wrote as interrupted
+// while the run was still starting is settled too. It reports whether it wrote.
 func (s *Store) FinishDelegation(id, clientRequestID string) (bool, error) {
-	return s.settleDelegation(id, clientRequestID, DelegationFinished)
-}
-
-// InterruptDelegation marks the delegation of id interrupted when
-// clientRequestID is its delegated run and it is still recorded as running.
-// It reports whether it wrote.
-func (s *Store) InterruptDelegation(id, clientRequestID string) (bool, error) {
-	return s.settleDelegation(id, clientRequestID, DelegationInterrupted)
-}
-
-func (s *Store) settleDelegation(id, clientRequestID, state string) (bool, error) {
+	settles := func(delegation *Delegation) bool {
+		return delegation != nil && delegation.ClientRequestID == clientRequestID &&
+			(delegation.State == DelegationRunning || delegation.State == DelegationInterrupted)
+	}
 	changed := false
 	err := s.withLock(func() error {
 		meta, err := s.metaLocked(id)
 		if err != nil {
 			return err
 		}
-		if meta.Delegation == nil || meta.Delegation.ClientRequestID != clientRequestID || meta.Delegation.State != DelegationRunning {
+		if !settles(meta.Delegation) {
 			return nil
 		}
 		d, err := s.readForWrite(id)
 		if err != nil {
 			return err
 		}
-		delegation := d.Meta.Delegation
-		if delegation == nil || delegation.ClientRequestID != clientRequestID || delegation.State != DelegationRunning {
+		if !settles(d.Meta.Delegation) {
 			return nil
 		}
-		delegation.State = state
+		d.Meta.Delegation.State = DelegationFinished
 		changed = true
 		return s.write(d)
 	})
 	return changed, err
-}
-
-// RunningDelegations lists the sessions whose stored delegation is running.
-func (s *Store) RunningDelegations() (out []Meta, err error) {
-	err = s.withLock(func() error {
-		if err := s.syncSummariesLocked(context.Background()); err != nil {
-			return err
-		}
-		for _, entry := range s.summaries.entries {
-			if entry.meta.TaskID == "" && entry.meta.Delegation != nil && entry.meta.Delegation.State == DelegationRunning {
-				out = append(out, cloneMeta(entry.meta))
-			}
-		}
-		return nil
-	})
-	return out, err
 }
 
 // ChildrenOf lists the direct child sessions of parentID, newest first.

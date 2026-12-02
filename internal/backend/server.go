@@ -141,9 +141,6 @@ type Server struct {
 	// whose delegated run has not started yet; their running delegation is
 	// not stale.
 	startingChildren sync.Map
-	// staleDelegations settles once, on the first session list, snapshot or
-	// change read, the delegations a previous process left running.
-	staleDelegations sync.Once
 	// background tracks the server's own goroutines that are not runs (wake
 	// dispatch, deferred event writes); Close waits for them.
 	background goGroup

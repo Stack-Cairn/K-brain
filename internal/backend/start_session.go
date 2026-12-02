@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -376,7 +377,7 @@ func (s *Server) createAndStartChild(ctx context.Context, rt *runtimeSession, ru
 		// Marked before the session is written, so no reader sees it unmarked.
 		starting = append(starting, meta.ID)
 		s.startingChildren.Store(meta.ID, true)
-		meta.Delegation = &session.Delegation{Brief: args.Brief, Reason: args.Reason, Initiation: initiation, ParentRunID: runID, ParentToolCall: toolCallID, ClientRequestID: delegatedRequestID(meta.ID), State: session.DelegationRunning}
+		meta.Delegation = &session.Delegation{Brief: args.Brief, Reason: args.Reason, Initiation: initiation, ParentRunID: runID, ParentToolCall: toolCallID, ClientRequestID: delegatedRequestID(meta.ID), State: session.DelegationRunning, StartedAt: time.Now().UTC()}
 		meta.LastRun = &session.LastRunOptions{Options: encoded, Model: model.Model, Provider: model.Provider, HookPolicy: in.HookPolicy, HookScopeID: in.HookScopeID}
 	})
 	switch {
@@ -431,8 +432,9 @@ func (s *Server) startDelegatedRun(childID, brief string, model protocol.ModelRe
 
 // discardChildSession deletes a child session whose run did not start, the
 // same way DELETE /v1/sessions/{id} does. When that handler cannot (the
-// backend is closing and loads no runtime) the transcript is deleted directly,
-// so no child is left with a delegation that never ran.
+// backend is closing and loads no runtime) the transcript and the files kept
+// beside it are deleted directly, so no child is left with a delegation that
+// never ran.
 func (s *Server) discardChildSession(id string) {
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodDelete, "/v1/sessions/"+id, nil)
 	if err == nil {
@@ -445,6 +447,10 @@ func (s *Server) discardChildSession(id string) {
 	}
 	if err := s.store.Delete(id); err != nil && !errors.Is(err, session.ErrNotFound) {
 		log.Printf("backend: delete child session %s: %v", id, err)
+		return
+	}
+	if err := s.removeSessionFiles(id); err != nil {
+		log.Printf("backend: remove files of child session %s: %v", id, err)
 	}
 }
 
@@ -606,68 +612,48 @@ func (rt *runtimeSession) activeRunLocked() *protocol.SessionActiveRun {
 // withRunState fills the run fields of a summary: external_run from the store,
 // otherwise active_run from a loaded runtime. Callers must not hold any rt.mu.
 func (s *Server) withRunState(out protocol.SessionSummary, external *session.ExternalRun) protocol.SessionSummary {
+	// Read before the run: a child leaves startingChildren only once its run
+	// is active or its delegation settled.
+	_, starting := s.startingChildren.Load(out.ID)
 	out.ExternalRun = externalRunView(external)
 	out.ActiveRun = nil
 	if out.ExternalRun == nil {
 		out.ActiveRun = s.loadedActiveRun(out.ID)
 	}
-	return s.withDelegationState(out)
+	return delegationState(out, starting)
 }
 
-// withDelegationState reports a stored running delegation as interrupted when
-// no run serves it: none here, none in another process, and the child is not
-// between creation and the start of its run. out's run fields must be set.
+// delegationStartGrace is how long a running delegation with no run serving
+// it still reads as running: another backend on the same data directory may
+// be between creating the child and starting its run.
+const delegationStartGrace = 2 * time.Minute
+
+// withDelegationState is delegationState for a summary whose run fields are
+// already set.
 func (s *Server) withDelegationState(out protocol.SessionSummary) protocol.SessionSummary {
-	if out.Delegation == nil || out.Delegation.State != session.DelegationRunning || out.ActiveRun != nil || out.ExternalRun != nil {
+	_, starting := s.startingChildren.Load(out.ID)
+	return delegationState(out, starting)
+}
+
+// delegationState reports a stored running delegation as interrupted when no
+// run serves it: none here, none in another process, the child is not being
+// started here, and it is older than delegationStartGrace. Nothing is written:
+// the delegated run settles the stored state itself when it ends.
+func delegationState(out protocol.SessionSummary, starting bool) protocol.SessionSummary {
+	if out.Delegation == nil || out.Delegation.State != session.DelegationRunning || out.ActiveRun != nil || out.ExternalRun != nil || starting {
 		return out
 	}
-	if _, starting := s.startingChildren.Load(out.ID); starting {
+	since := out.Delegation.StartedAt
+	if since.IsZero() {
+		since = out.UpdatedAt
+	}
+	if time.Since(since) < delegationStartGrace {
 		return out
 	}
 	delegation := *out.Delegation
 	delegation.State = session.DelegationInterrupted
 	out.Delegation = &delegation
 	return out
-}
-
-// settleStaleDelegations runs interruptStaleDelegations once. It is called
-// where clients first read summaries, which build the store's summary index
-// anyway, so start-up does not build it earlier.
-func (s *Server) settleStaleDelegations() {
-	s.staleDelegations.Do(s.interruptStaleDelegations)
-}
-
-// interruptStaleDelegations rewrites the running delegations a previous
-// process left behind as interrupted, through the store so session-change
-// readers see it.
-func (s *Server) interruptStaleDelegations() {
-	if s.store == nil {
-		return
-	}
-	metas, err := s.store.RunningDelegations()
-	if err != nil {
-		log.Printf("backend: list running delegations: %v", err)
-		return
-	}
-	for _, meta := range metas {
-		if s.shuttingDown.Load() {
-			return
-		}
-		// Checked in this order: a child leaves startingChildren only once its
-		// run is active or its delegation settled.
-		if _, starting := s.startingChildren.Load(meta.ID); starting {
-			continue
-		}
-		if s.loadedActiveRun(meta.ID) != nil {
-			continue
-		}
-		if _, busy := s.store.ExternalRun(meta.ID); busy {
-			continue
-		}
-		if _, err := s.store.InterruptDelegation(meta.ID, meta.Delegation.ClientRequestID); err != nil && !errors.Is(err, session.ErrNotFound) && !errors.Is(err, session.ErrClosed) {
-			log.Printf("backend: interrupt delegation of %s: %v", meta.ID, err)
-		}
-	}
 }
 
 // noteRunStateChanged tells session-change readers that the session's
@@ -686,5 +672,5 @@ func delegationView(delegation *session.Delegation) *protocol.SessionDelegation 
 	if delegation == nil {
 		return nil
 	}
-	return &protocol.SessionDelegation{Initiation: delegation.Initiation, Reason: delegation.Reason, State: delegation.State, ParentRunID: delegation.ParentRunID, ParentToolCallID: delegation.ParentToolCall, ClientRequestID: delegation.ClientRequestID}
+	return &protocol.SessionDelegation{Initiation: delegation.Initiation, Reason: delegation.Reason, State: delegation.State, ParentRunID: delegation.ParentRunID, ParentToolCallID: delegation.ParentToolCall, ClientRequestID: delegation.ClientRequestID, StartedAt: delegation.StartedAt}
 }
