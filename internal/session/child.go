@@ -1,7 +1,9 @@
 package session
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,8 +14,7 @@ import (
 // Origin values for Meta.Origin.
 const (
 	OriginUser = "user"
-	// OriginModel is reserved for sessions a model opens; CreateChild does not
-	// accept it yet.
+	// OriginModel marks a child session a model opened with StartSession.
 	OriginModel = "model"
 )
 
@@ -99,10 +100,17 @@ func (s *Store) metaLocked(id string) (Meta, error) {
 // CreateChild creates a session under parentID. An empty cwd inherits the
 // parent's working directory.
 func (s *Store) CreateChild(parentID, origin, cwd, model, provider string) (string, error) {
+	return s.CreateChildWith(parentID, origin, cwd, model, provider, nil)
+}
+
+// CreateChildWith is CreateChild that also lets init fill the new session's
+// metadata (title, delegation, last run) in the same write that links it to
+// the parent, so no reader sees the child half set up.
+func (s *Store) CreateChildWith(parentID, origin, cwd, model, provider string, init func(*Meta)) (string, error) {
 	if origin == "" {
 		origin = OriginUser
 	}
-	if origin != OriginUser {
+	if origin != OriginUser && origin != OriginModel {
 		return "", ErrInvalidOrigin
 	}
 	// No transcript directory can carry a longer name; the file system rejects it
@@ -143,6 +151,9 @@ func (s *Store) CreateChild(parentID, origin, cwd, model, provider string) (stri
 		return "", err
 	}
 	if err := s.update(id, func(d *sessionData) error {
+		if init != nil {
+			init(&d.Meta)
+		}
 		d.Meta.ParentSessionID, d.Meta.Origin = parentID, origin
 		return nil
 	}); err != nil {
@@ -150,6 +161,63 @@ func (s *Store) CreateChild(parentID, origin, cwd, model, provider string) (stri
 		return "", err
 	}
 	return id, nil
+}
+
+// SetLastRun stores the options of the latest user run. It skips the write when
+// they equal the stored ones, so repeated runs do not rewrite the transcript.
+func (s *Store) SetLastRun(id string, run LastRunOptions) error {
+	return s.withLock(func() error {
+		meta, err := s.metaLocked(id)
+		if err != nil {
+			return err
+		}
+		if lastRunEqual(meta.LastRun, &run) {
+			return nil
+		}
+		d, err := s.readForWrite(id)
+		if err != nil {
+			return err
+		}
+		stored := run
+		stored.Options = append(json.RawMessage(nil), run.Options...)
+		d.Meta.LastRun = &stored
+		return s.write(d)
+	})
+}
+
+func lastRunEqual(left, right *LastRunOptions) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.Model == right.Model && left.Provider == right.Provider && left.HookPolicy == right.HookPolicy &&
+		left.HookScopeID == right.HookScopeID && bytes.Equal(left.Options, right.Options)
+}
+
+// FinishDelegation marks the delegation of id finished when clientRequestID
+// is its delegated run and it is still running. It reports whether it wrote.
+func (s *Store) FinishDelegation(id, clientRequestID string) (bool, error) {
+	changed := false
+	err := s.withLock(func() error {
+		meta, err := s.metaLocked(id)
+		if err != nil {
+			return err
+		}
+		if meta.Delegation == nil || meta.Delegation.ClientRequestID != clientRequestID || meta.Delegation.State != DelegationRunning {
+			return nil
+		}
+		d, err := s.readForWrite(id)
+		if err != nil {
+			return err
+		}
+		delegation := d.Meta.Delegation
+		if delegation == nil || delegation.ClientRequestID != clientRequestID || delegation.State != DelegationRunning {
+			return nil
+		}
+		delegation.State = DelegationFinished
+		changed = true
+		return s.write(d)
+	})
+	return changed, err
 }
 
 // ChildrenOf lists the direct child sessions of parentID, newest first.

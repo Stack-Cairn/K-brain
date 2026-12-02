@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -64,6 +65,40 @@ type Meta struct {
 	// it. Both are written at creation and never change.
 	ParentSessionID string `json:"parent_session_id,omitempty"`
 	Origin          string `json:"origin,omitempty"` // "user" | "model"
+	// Delegation records the task a model handed to this child session; child
+	// sessions the user opened have none.
+	Delegation *Delegation `json:"delegation,omitempty"`
+	// LastRun holds the options of the latest run the user started here.
+	LastRun *LastRunOptions `json:"last_run,omitempty"`
+}
+
+// Delegation states.
+const (
+	DelegationRunning  = "running"
+	DelegationFinished = "finished"
+)
+
+// Delegation is the task a model handed to a child session with StartSession.
+type Delegation struct {
+	Brief      string `json:"brief"`
+	Reason     string `json:"reason,omitempty"`
+	Initiation string `json:"initiation"` // "instructed" | "suggested"
+	// ParentRunID and ParentToolCall identify the StartSession call.
+	ParentRunID    string `json:"parent_run_id"`
+	ParentToolCall string `json:"parent_tool_call_id"`
+	// ClientRequestID is the request id of the delegated run.
+	ClientRequestID string `json:"client_request_id"`
+	State           string `json:"state"` // DelegationRunning | DelegationFinished
+}
+
+// LastRunOptions are the request settings of a run, without the parts that
+// belong to one message only (client tools, referenced conversations).
+type LastRunOptions struct {
+	Options     json.RawMessage `json:"options"` // protocol.RunOptions
+	Model       string          `json:"model"`
+	Provider    string          `json:"provider"`
+	HookPolicy  string          `json:"hook_policy,omitempty"`
+	HookScopeID string          `json:"hook_scope_id,omitempty"`
 }
 
 type Task struct {

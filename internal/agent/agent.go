@@ -776,6 +776,8 @@ func (a *Agent) turnPending(ctx context.Context, input string, parts []ai.Conten
 		PromptContext: a.todoContext(), PromptSnapshots: a.contextSnapshots()}
 	if backgroundNotice(ctx) {
 		userMessage.Authored, userMessage.Origin = false, ai.OriginBackground
+	} else if delegatedTask(ctx) {
+		userMessage.Authored, userMessage.Origin = false, ai.OriginDelegated
 	}
 	if snapshot, ok := turnSnapshot(ctx); ok {
 		userMessage.PromptSnapshots = append(userMessage.PromptSnapshots, snapshot)
@@ -786,7 +788,7 @@ func (a *Agent) turnPending(ctx context.Context, input string, parts []ai.Conten
 	hookSnapshot := promptHookSnapshot(promptHook.AdditionalContext)
 	// The snapshot and the notice mark belong to this turn only; subagents, workflow
 	// agents and background tasks started by its tools inherit ctx and must not get them.
-	ctx = withoutBackgroundNotice(withoutTurnSnapshot(ctx))
+	ctx = withoutDelegatedTask(withoutBackgroundNotice(withoutTurnSnapshot(ctx)))
 	if resumeID != "" {
 		userMessage.ID = resumeID
 	}

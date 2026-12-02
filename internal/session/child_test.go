@@ -2,6 +2,7 @@ package session
 
 import (
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -53,11 +54,72 @@ func TestCreateChildRecordsParentAndInheritsCWD(t *testing.T) {
 	}
 }
 
-func TestCreateChildRejectsModelOrigin(t *testing.T) {
+func TestCreateChildOrigins(t *testing.T) {
 	st := openChildTestStore(t)
 	parent, _ := st.Create("/w", "m", "p")
-	if _, err := st.CreateChild(parent, OriginModel, "", "m", "p"); !errors.Is(err, ErrInvalidOrigin) {
-		t.Fatalf("origin model: err = %v", err)
+	if _, err := st.CreateChild(parent, "robot", "", "m", "p"); !errors.Is(err, ErrInvalidOrigin) {
+		t.Fatalf("unknown origin: err = %v", err)
+	}
+	id, err := st.CreateChildWith(parent, OriginModel, "", "m", "p", func(meta *Meta) {
+		meta.Title = "Fix typos"
+		meta.Delegation = &Delegation{Brief: "find typos", Initiation: "instructed", ClientRequestID: "child-x-task", State: DelegationRunning}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := st.Meta(id)
+	if err != nil || meta.Origin != OriginModel || meta.Title != "Fix typos" || meta.Delegation == nil || meta.Delegation.Brief != "find typos" {
+		t.Fatalf("model child meta = %+v, %v", meta, err)
+	}
+}
+
+func TestFinishDelegationOnlyForItsRun(t *testing.T) {
+	st := openChildTestStore(t)
+	parent, _ := st.Create("/w", "m", "p")
+	id, err := st.CreateChildWith(parent, OriginModel, "", "m", "p", func(meta *Meta) {
+		meta.Delegation = &Delegation{Brief: "b", Initiation: "suggested", ClientRequestID: "child-task", State: DelegationRunning}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := st.FinishDelegation(id, "another-run"); err != nil || changed {
+		t.Fatalf("finish with another run = %v, %v", changed, err)
+	}
+	if changed, err := st.FinishDelegation(id, "child-task"); err != nil || !changed {
+		t.Fatalf("finish = %v, %v", changed, err)
+	}
+	if changed, err := st.FinishDelegation(id, "child-task"); err != nil || changed {
+		t.Fatalf("second finish = %v, %v", changed, err)
+	}
+	if meta, _ := st.Meta(id); meta.Delegation.State != DelegationFinished {
+		t.Fatalf("state = %q", meta.Delegation.State)
+	}
+	if changed, err := st.FinishDelegation(parent, "child-task"); err != nil || changed {
+		t.Fatalf("finish without delegation = %v, %v", changed, err)
+	}
+}
+
+func TestSetLastRunSkipsEqualWrites(t *testing.T) {
+	st := openChildTestStore(t)
+	id, _ := st.Create("/w", "m", "p")
+	run := LastRunOptions{Options: []byte(`{"mode":"agent"}`), Model: "m", Provider: "p"}
+	if err := st.SetLastRun(id, run); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(st.TranscriptPath(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetLastRun(id, run); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(st.TranscriptPath(id))
+	if !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
+		t.Fatal("an equal last run rewrote the transcript")
+	}
+	meta, _ := st.Meta(id)
+	if meta.LastRun == nil || string(meta.LastRun.Options) != `{"mode":"agent"}` || meta.LastRun.Model != "m" {
+		t.Fatalf("last run = %+v", meta.LastRun)
 	}
 }
 

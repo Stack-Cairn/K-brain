@@ -169,11 +169,11 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := protocol.SessionPage{Version: protocol.Version, TotalCount: result.Total, Sessions: []protocol.SessionSummary{}, Epoch: result.Epoch, Revision: strconv.FormatUint(result.Revision, 10)}
 	for i, meta := range result.Sessions {
-		item := s.sessionSummary(meta, result.MessageCounts[i])
+		var external *session.ExternalRun
 		if i < len(result.ExternalRuns) {
-			item.ExternalRun = externalRunView(result.ExternalRuns[i])
+			external = result.ExternalRuns[i]
 		}
-		out.Sessions = append(out.Sessions, item)
+		out.Sessions = append(out.Sessions, s.withRunState(s.sessionSummary(meta, result.MessageCounts[i]), external))
 	}
 	writeJSON(w, 200, out)
 }

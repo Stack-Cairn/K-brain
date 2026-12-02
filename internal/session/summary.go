@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -143,7 +144,25 @@ func cloneMeta(meta Meta) Meta {
 			meta.ModelUsage[key] = cloneSummaryUsage(usage)
 		}
 	}
+	if meta.Delegation != nil {
+		delegation := *meta.Delegation
+		meta.Delegation = &delegation
+	}
+	if meta.LastRun != nil {
+		lastRun := *meta.LastRun
+		lastRun.Options = append(json.RawMessage(nil), lastRun.Options...)
+		meta.LastRun = &lastRun
+	}
 	return meta
+}
+
+// delegationEqual compares the delegation fields a summary shows.
+func delegationEqual(left, right *Delegation) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.Initiation == right.Initiation && left.Reason == right.Reason && left.State == right.State &&
+		left.ParentRunID == right.ParentRunID && left.ParentToolCall == right.ParentToolCall && left.ClientRequestID == right.ClientRequestID
 }
 
 func summaryListed(entry summaryEntry) bool {
@@ -166,6 +185,7 @@ func summaryProjectionEqual(left, right summaryEntry) bool {
 		left.meta.TaskID == right.meta.TaskID &&
 		left.meta.ParentSessionID == right.meta.ParentSessionID &&
 		left.meta.Origin == right.meta.Origin &&
+		delegationEqual(left.meta.Delegation, right.meta.Delegation) &&
 		left.count == right.count &&
 		externalRunEqual(left.external, right.external)
 }
@@ -564,6 +584,25 @@ func (s *Store) republishDescendantsLocked(gone map[string]bool) {
 	for _, id := range ids {
 		s.recordSummaryChangeLocked(id, summaryEntry{}, false, state.entries[id], true)
 	}
+}
+
+// RepublishSummary records an upsert for id although its stored summary did
+// not change: the backend adds state the store does not hold (a running turn,
+// a pending prompt) to the summary it serves. A session the change feed does
+// not track yet is skipped; its first write records it.
+func (s *Store) RepublishSummary(id string) error {
+	return s.withLock(func() error {
+		state := s.summaries
+		if state == nil {
+			return nil
+		}
+		entry, ok := state.entries[id]
+		if !ok {
+			return nil
+		}
+		s.recordSummaryChangeLocked(id, summaryEntry{}, false, entry, true)
+		return nil
+	})
 }
 
 func summaryCursor(state *summaryState) SummaryCursor {

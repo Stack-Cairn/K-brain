@@ -37,9 +37,7 @@ type sessionHTTPSnapshot struct {
 }
 
 func (s *Server) summaryView(item session.SummaryItem) protocol.SessionSummary {
-	out := s.sessionSummary(item.Meta, item.MessageCount)
-	out.ExternalRun = externalRunView(item.ExternalRun)
-	return out
+	return s.withRunState(s.sessionSummary(item.Meta, item.MessageCount), item.ExternalRun)
 }
 
 func snapshotWorkdirs(items []session.SummaryItem) []protocol.SessionWorkdir {
@@ -318,8 +316,7 @@ func (s *Server) sessionChanges(w http.ResponseWriter, r *http.Request) {
 		listed := change.Kind == "upsert" && archive.Listed(change.Meta, change.MessageCount)
 		item := protocol.SessionChange{ID: change.ID, Revision: strconv.FormatUint(change.Revision, 10), Kind: change.Kind, Listed: listed}
 		if change.Kind == "upsert" {
-			summary := s.sessionSummary(change.Meta, change.MessageCount)
-			summary.ExternalRun = externalRunView(change.ExternalRun)
+			summary := s.withRunState(s.sessionSummary(change.Meta, change.MessageCount), change.ExternalRun)
 			item.Session = &summary
 		}
 		out.Changes = append(out.Changes, item)

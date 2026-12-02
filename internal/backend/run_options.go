@@ -30,6 +30,8 @@ var alwaysKnownTools = map[string]bool{
 	tools.WebSearchToolName: true,
 	"remember":              true,
 	"forget":                true,
+	// StartSession exists only in some runs (options.child_sessions, depth).
+	StartSessionToolName: true,
 }
 
 func normalizeRunOptions(in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
@@ -109,6 +111,13 @@ func normalizeRunOptionsWith(sessionID string, readable, family bool, in *protoc
 	if out.PermissionMode == permissions.Plan {
 		out.PlanModeEnabled = true
 	}
+	if out.ChildSessionLimit < 0 {
+		return protocol.RunOptions{}, fmt.Errorf("options.child_session_limit must not be negative")
+	}
+	if out.PlanModeEnabled {
+		// A planning turn only reads; StartSession would act on the plan.
+		out.ChildSessions = false
+	}
 	if out.Reasoning != "" && !slices.Contains(runReasoning, out.Reasoning) {
 		return protocol.RunOptions{}, fmt.Errorf("options.reasoning is invalid")
 	}
@@ -148,6 +157,10 @@ func normalizeRunOptionsWith(sessionID string, readable, family bool, in *protoc
 	if len(refs) > 0 || family {
 		// The run gets ReadConversation: policies may name it and a client tool may not.
 		available = append(append([]tools.Tool(nil), available...), readConversationToolDef())
+	}
+	if out.ChildSessions {
+		// The run may get StartSession: policies may name it and a client tool may not.
+		available = append(append([]tools.Tool(nil), available...), startSessionToolDef())
 	}
 	clientTools, err := normalizeClientTools(out.ClientTools, available)
 	if err != nil {

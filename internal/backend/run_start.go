@@ -176,6 +176,8 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 	}
 	if runtimePromptRun(ctx) && in.ResumeMessageID == "" {
 		user.Origin = ai.OriginBackground
+	} else if isDelegatedRun(ctx) && in.ResumeMessageID == "" {
+		user.Origin = ai.OriginDelegated
 	}
 	rollback := func() {}
 	if admit != nil {
@@ -216,6 +218,8 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 	}
 	rt.runLease, leaseHanded = lease, true
 	rt.noteRunAcceptedLocked(ctx, in)
+	s.recordLastRunLocked(ctx, rt, in)
+	s.noteRunStateChanged(rt)
 	rt.leases.Add(1)
 	rt.runWorkers.Add(1)
 	go func() {

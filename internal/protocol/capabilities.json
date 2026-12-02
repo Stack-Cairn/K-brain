@@ -373,6 +373,15 @@
       "firstRelease": "v0.107.52",
       "evidenceCommit": "pending",
       "missing": "POST /v1/sessions rejects parent_session_id and origin with 400 (unknown field); summaries have no parent_session_id, origin or depth, and ReadConversation only reads explicitly referenced conversations. LiveAgent hides the child-session entry points and drops both fields from create requests."
+    },
+    {
+      "name": "model_child_sessions",
+      "type": "integer",
+      "compare": "eq",
+      "value": 1,
+      "firstRelease": "v0.107.52",
+      "evidenceCommit": "pending",
+      "missing": "POST /v1/sessions/{id}/runs rejects options.child_sessions and child_session_limit with 400 (unknown field), runs have no StartSession tool, permission requests carry no detail, and summaries have no active_run or delegation. LiveAgent drops both options, never shows the child-session suggestion card and does not reattach to runs it did not start."
     }
   ]
 }

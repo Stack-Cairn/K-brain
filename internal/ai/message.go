@@ -59,6 +59,10 @@ type Message struct {
 // user typed.
 const OriginBackground = "background"
 
+// OriginDelegated marks the first user-role message of a child session a model
+// opened: the task the parent session handed over, written by the model.
+const OriginDelegated = "delegated"
+
 // PromptSnapshot records the source and rendered value of backend-owned context.
 type PromptSnapshot struct {
 	Source string `json:"source"`

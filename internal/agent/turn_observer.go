@@ -67,6 +67,27 @@ func withoutBackgroundNotice(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backgroundNoticeKey{}, false)
 }
 
+type delegatedTaskKey struct{}
+
+// WithDelegatedTask marks the turn's user message as a task another session's
+// model handed over: it is not authored and carries ai.OriginDelegated.
+func WithDelegatedTask(ctx context.Context) context.Context {
+	return context.WithValue(ctx, delegatedTaskKey{}, true)
+}
+
+func delegatedTask(ctx context.Context) bool {
+	delegated, _ := ctx.Value(delegatedTaskKey{}).(bool)
+	return delegated
+}
+
+// withoutDelegatedTask drops the mark once the turn's user message carries it.
+func withoutDelegatedTask(ctx context.Context) context.Context {
+	if !delegatedTask(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, delegatedTaskKey{}, false)
+}
+
 func WithUserMessageID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, userMessageIDKey{}, id)
 }

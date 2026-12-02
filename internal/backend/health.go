@@ -145,6 +145,12 @@ type healthCapabilities struct {
 	// and runs in a parent or child session may read each other with
 	// ReadConversation without explicit references.
 	ChildSessions int `json:"child_sessions"`
+	// ModelChildSessions is 1 where runs accept options.child_sessions and
+	// child_session_limit and may then get the StartSession tool, permission
+	// requests may carry detail (kind "start_session"), session summaries carry
+	// active_run and delegation, and a delegated task message has origin
+	// "delegated".
+	ModelChildSessions int `json:"model_child_sessions"`
 }
 
 // healthRunSandboxV1 describes per-run sandboxing (options.sandbox). Clients
@@ -272,6 +278,7 @@ func (s *Server) health() healthResponse {
 			HistoryImportPrefixUpdate:   1,
 			ConversationReferences:      1,
 			ChildSessions:               1,
+			ModelChildSessions:          1,
 		},
 		HostBridge: s.hostBridge.status(),
 	}

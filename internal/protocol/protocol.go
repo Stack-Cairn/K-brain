@@ -100,6 +100,36 @@ type SessionSummary struct {
 	// (capability session_external_runs). This backend refuses runs and history
 	// edits for the session until it is cleared.
 	ExternalRun *SessionExternalRun `json:"external_run,omitempty"`
+	// ActiveRun is set while this backend runs a turn in the session and has its
+	// runtime loaded (capability model_child_sessions). It never appears with
+	// ExternalRun. Clients attach to the run by its client_request_id.
+	ActiveRun *SessionActiveRun `json:"active_run,omitempty"`
+	// Delegation is set on a child session a model opened with StartSession
+	// (capability model_child_sessions); the task text itself is the session's
+	// first message.
+	Delegation *SessionDelegation `json:"delegation,omitempty"`
+}
+
+// SessionActiveRun names the turn this backend is running in a session.
+type SessionActiveRun struct {
+	RunID           string `json:"run_id"`
+	ClientRequestID string `json:"client_request_id"`
+	// AwaitingUser is true while a permission prompt, question or MCP
+	// elicitation of the run waits for an answer.
+	AwaitingUser bool `json:"awaiting_user,omitempty"`
+}
+
+// SessionDelegation describes how a model handed a task to a child session.
+// Initiation is "instructed" (the user asked for it) or "suggested" (the user
+// approved the model's suggestion); State is "running" until the delegated run
+// ends, then "finished".
+type SessionDelegation struct {
+	Initiation       string `json:"initiation"`
+	Reason           string `json:"reason,omitempty"`
+	State            string `json:"state"`
+	ParentRunID      string `json:"parent_run_id"`
+	ParentToolCallID string `json:"parent_tool_call_id,omitempty"`
+	ClientRequestID  string `json:"client_request_id"`
 }
 
 // SessionExternalRun describes a turn running in another process.
@@ -204,7 +234,9 @@ type Message struct {
 	// Origin is "background" on a user-role notice the runtime delivered on its
 	// own (a wait result, a process exit, a background task report, a goal
 	// continuation round, the new-context notice, the output-limit continuation
-	// reminder); it is absent on messages the user wrote.
+	// reminder), and "delegated" on the task a parent session's model handed to
+	// a child session it opened (capability model_child_sessions); it is absent
+	// on messages the user wrote.
 	Origin string `json:"origin,omitempty"`
 	// Authored exposes persisted user provenance for history display. It is
 	// output metadata; ToAIMessage does not trust clients to assign authorship.
@@ -424,6 +456,20 @@ type PermissionRequest struct {
 	// Preview is the change a file tool (write, edit, Write, Edit) will make;
 	// absent for other tools and when there is nothing to show.
 	Preview *PermissionPreview `json:"preview,omitempty"`
+	// Detail carries tool-specific content to show; Kind says which kind
+	// (capability model_child_sessions adds "start_session").
+	Detail *PermissionDetail `json:"detail,omitempty"`
+}
+
+// PermissionDetail is the content of a prompt that is more than a command. For
+// kind "start_session" Title, Brief and Reason describe the child session the
+// model suggests; the options are allow_once (start it), do_here and reject.
+// Answer do_here with decision "reject" and reason "do_here".
+type PermissionDetail struct {
+	Kind   string `json:"kind"`
+	Title  string `json:"title,omitempty"`
+	Brief  string `json:"brief,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // PermissionPreview shows a pending file change while the user decides.
@@ -761,6 +807,13 @@ type RunOptions struct {
 	// them, through the ReadConversation tool; background wake-ups do not
 	// inherit them.
 	ReferencedConversations []ReferencedConversation `json:"referenced_conversations,omitempty"`
+	// ChildSessions (capability model_child_sessions) offers the StartSession
+	// tool in agent mode outside plan mode, unless the session is already two
+	// levels deep or is a subagent session.
+	ChildSessions bool `json:"child_sessions,omitempty"`
+	// ChildSessionLimit is the number of running child sessions at which the
+	// model must ask the user before opening another; 0 means 5.
+	ChildSessionLimit int `json:"child_session_limit,omitempty"`
 }
 
 // ReferencedConversation is one conversation a run may read. ID is the client's

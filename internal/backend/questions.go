@@ -301,6 +301,7 @@ func (s *Server) waitQuestion(ctx context.Context, rt *runtimeSession, runID, to
 	}
 	rt.questions[waiter.request.QuestionID] = waiter
 	rt.mu.Unlock()
+	s.noteRunStateChanged(rt)
 	timer := time.NewTimer(time.Until(time.UnixMilli(waiter.request.DeadlineAt)))
 	defer timer.Stop()
 	select {
@@ -309,6 +310,8 @@ func (s *Server) waitQuestion(ctx context.Context, rt *runtimeSession, runID, to
 	case <-ctx.Done():
 	}
 	rt.mu.Lock()
+	// Deferred first, so it runs after the delete and the unlock.
+	defer s.noteRunStateChanged(rt)
 	defer rt.mu.Unlock()
 	defer delete(rt.questions, waiter.request.QuestionID)
 	if waiter.resolution == nil {

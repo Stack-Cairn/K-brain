@@ -263,6 +263,9 @@ type runtimeSession struct {
 	// subagents tracks this runtime's subagents; see subagents.go.
 	subagentMu sync.Mutex
 	subagents  map[string]*liveSubagent
+	// childStart serializes StartSession's count, create and start in this
+	// session, so parallel calls cannot all pass the running-children limit.
+	childStart sync.Mutex
 }
 
 func New(opts Options) (*Server, error) {
@@ -940,6 +943,9 @@ func (s *Server) sessionSnapshotView(rt *runtimeSession, snap session.HistorySna
 	out.CreatedAt = snap.CreatedAt
 	if run, busy := s.store.ExternalRun(rt.id); busy {
 		out.ExternalRun = externalRunView(&run)
+	} else {
+		// The caller holds rt.mu.
+		out.ActiveRun = rt.activeRunLocked()
 	}
 	for _, msg := range snap.Messages {
 		out.Messages = append(out.Messages, protocol.FromAIMessage(msg))
@@ -970,6 +976,7 @@ func summary(meta session.Meta, count int) protocol.SessionSummary {
 	if meta.TaskID == "" {
 		out.ForkedFrom, out.ForkSeq = meta.ForkedFrom, meta.ForkSeq
 		out.ParentSessionID, out.Origin = meta.ParentSessionID, meta.Origin
+		out.Delegation = delegationView(meta.Delegation)
 	}
 	return out
 }
@@ -1565,7 +1572,7 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	progress := &runProgress{started: time.Now(), publish: rt.publish}
 	progress.phase("preparing")
 	rt.mu.Lock()
-	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withSessionReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, options.ClientTools), rt.agent.WorkingDir, options), rt.id, options))
+	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withStartSessionTool(s.withSessionReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, options.ClientTools), rt.agent.WorkingDir, options), rt.id, options), rt, runID, in, options))
 	rt.mu.Unlock()
 	defer func() {
 		rt.mu.Lock()
@@ -1587,6 +1594,7 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 		rt.changed = make(chan struct{})
 		close(old)
 		rt.mu.Unlock()
+		s.noteRunStateChanged(rt)
 	}()
 	message := protocol.Message{Role: protocol.RoleUser}
 	if in.Prompt != "" {
@@ -1832,12 +1840,22 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 			ctx = agent.WithUserMessageID(ctx, messageID)
 		}
 		ctx = tools.WithFileMutationObserver(ctx, capture.capture)
+	}
+	delegated := isDelegatedRun(ctx)
+	if capture != nil || delegated {
 		ctx = agent.WithUserMessageObserver(ctx, func(message ai.Message) error {
-			capture.mu.Lock()
-			if capture.turnID == "" {
-				capture.turnID = message.ID
+			if capture != nil {
+				capture.mu.Lock()
+				if capture.turnID == "" {
+					capture.turnID = message.ID
+				}
+				capture.mu.Unlock()
 			}
-			capture.mu.Unlock()
+			if delegated {
+				// Save the task at once: a new child session is listed only once it
+				// has a message, and its first step may wait on the user.
+				rt.saveRunStep()
+			}
 			return nil
 		})
 	}
@@ -1911,6 +1929,8 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 		turnCtx := ctx
 		if runtimePromptRun(ctx) {
 			turnCtx = agent.WithBackgroundNotice(ctx)
+		} else if delegated {
+			turnCtx = agent.WithDelegatedTask(ctx)
 		}
 		_, err = rt.agent.TurnParts(turnCtx, converted.Content, converted.Parts, ev)
 	}
@@ -1993,6 +2013,8 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 		}
 	}
 	finish := func(kind string, terminal protocol.RunTerminal) {
+		// Before the terminal event, so a client that sees it reads the new state.
+		s.finishDelegatedRun(ctx, rt, in.ClientRequestID)
 		_, publishErr := rt.publish(kind, terminal, "")
 		rt.mu.Lock()
 		defer rt.mu.Unlock()
@@ -2067,10 +2089,14 @@ func permissionPreview(p *tools.EditPreview) *protocol.PermissionPreview {
 // grants the session, labelling allow_once accordingly.
 // permissionPrompt carries what a prompt can remember: the suggested rules, the
 // project root they resolve against, and whether remembered rules may settle it.
+// options and detail replace the default allow/reject answers and add
+// tool-specific content (StartSession).
 type permissionPrompt struct {
 	suggestion *protocol.PermissionSuggestion
 	root       string
 	settleable bool
+	options    []protocol.PermissionOption
+	detail     *protocol.PermissionDetail
 }
 
 func (s *Server) waitPermission(rt *runtimeSession, runID string, req tools.GateRequest, sessionGrant bool, ctx context.Context, prompt permissionPrompt) (tools.GateDecision, string) {
@@ -2084,9 +2110,12 @@ func (s *Server) waitPermission(rt *runtimeSession, runID string, req tools.Gate
 	if prompt.suggestion != nil {
 		options = append(options, protocol.PermissionOption{ID: "allow_always", Label: "Allow and remember", Kind: "allow_always"})
 	}
+	if prompt.options != nil {
+		options = append([]protocol.PermissionOption(nil), prompt.options...)
+	}
 	gateReq := req
 	gateReq.Context = nil
-	p := &permissionWaiter{request: protocol.PermissionRequest{PermissionID: id, Tool: req.Tool, Command: req.Command, Shell: req.Shell, Rule: req.Rule, Description: req.Description, Options: options, Suggestion: prompt.suggestion, Scope: scope, ToolCallID: tools.ToolCallID(ctx), Preview: permissionPreview(req.Preview)}, result: make(chan tools.GateDecision, 1), reason: make(chan string, 1), gate: gateReq, root: prompt.root, ruleSettleable: prompt.settleable && !sessionGrant}
+	p := &permissionWaiter{request: protocol.PermissionRequest{PermissionID: id, Tool: req.Tool, Command: req.Command, Shell: req.Shell, Rule: req.Rule, Description: req.Description, Options: options, Suggestion: prompt.suggestion, Scope: scope, ToolCallID: tools.ToolCallID(ctx), Preview: permissionPreview(req.Preview), Detail: prompt.detail}, result: make(chan tools.GateDecision, 1), reason: make(chan string, 1), gate: gateReq, root: prompt.root, ruleSettleable: prompt.settleable && !sessionGrant}
 	rt.mu.Lock()
 	_, _, rememberable := computerApprovalRule(req.Command)
 	if sessionGrant && rememberable && rt.computerAllowAll {
@@ -2100,9 +2129,15 @@ func (s *Server) waitPermission(rt *runtimeSession, runID string, req tools.Gate
 	}
 	rt.mu.Unlock()
 	if err != nil {
-		return tools.GateReject, "publish permission request: " + err.Error()
+		return tools.GateReject, errPublishPermissionPrefix + err.Error()
 	}
-	defer func() { rt.mu.Lock(); delete(rt.permissions, id); rt.mu.Unlock() }()
+	s.noteRunStateChanged(rt)
+	defer func() {
+		rt.mu.Lock()
+		delete(rt.permissions, id)
+		rt.mu.Unlock()
+		s.noteRunStateChanged(rt)
+	}()
 	select {
 	case d := <-p.result:
 		reason := ""

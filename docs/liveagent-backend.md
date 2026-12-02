@@ -44,9 +44,10 @@ VITE_KBRAIN_TOKEN=<backend-token>
 | 用户/助手 | `ai.Message` | `Message` | LiveAgent 自有 `Message` 展示类型 |
 | 工具调用 | `ai.ToolCall` | `{id,name,arguments}`，历史中另有可选 `exit_code`/`timed_out`/`duration_ms` | `ToolCall` 与工具轨迹 |
 | 工具结果 | `tools.Result` | `{id,name,output,failed,cancelled}`，可选 `exit_code`/`timed_out`/`duration_ms` | `ToolResultMessage` |
-| 权限 | `tools.GateRequest` | `permission_id`, `tool`, `command`, `options`, `scope`, `tool_call_id`，可选 `preview` | 集中审批栏 |
+| 权限 | `tools.GateRequest` | `permission_id`, `tool`, `command`, `options`, `scope`, `tool_call_id`，可选 `preview`、`detail` | 集中审批栏 |
 | 子代理 | `agent.BackgroundTask` | `Subagent` | 状态与报告工具轨迹 |
-| 子会话 | `session.Meta.ParentSessionID` / `Origin` | 会话摘要的 `parent_session_id`、`origin`、`depth` | 侧边栏里嵌套在父会话下面 |
+| 子会话 | `session.Meta.ParentSessionID` / `Origin` / `Delegation` | 会话摘要的 `parent_session_id`、`origin`、`depth`、`delegation` | 侧边栏里嵌套在父会话下面 |
+| 运行中的一轮 | runtime `runID` / run record | 会话摘要的 `active_run` | 补挂正在跑的一轮 |
 | 流顺序 | durable event journal | 单会话单调递增 `seq` | 去重与续传游标 |
 | 用量 | `ai.Usage` | input/output/cache token 计数 | assistant usage |
 
@@ -71,7 +72,7 @@ VITE_KBRAIN_TOKEN=<backend-token>
 | POST | `/v1/mcp/search` | ToolSearch 语义的动态工具目录检索 |
 | POST | `/v1/mcp/tools/call` | 通过 Go manager 执行 MCP tool call；`ask` 策略先返回 `approval_required`，见下文“MCP 配置与运行选择” |
 | POST | `/v1/text/generate` | 无状态辅助文本生成；canonical `messages` 仅允许文本与 system/developer/user/assistant，后端不转发 tools |
-| GET / POST | `/v1/sessions` | 列出 / 创建会话；列表的 `archived=exclude|include|only` 见下文，`capabilities.session_archive` 表示支持；创建时可带 `parent_session_id` 开子会话，见下文“子会话”，`capabilities.child_sessions` 表示支持 |
+| GET / POST | `/v1/sessions` | 列出 / 创建会话；列表的 `archived=exclude|include|only` 见下文，`capabilities.session_archive` 表示支持；创建时可带 `parent_session_id` 开子会话，见下文“子会话”，`capabilities.child_sessions` 表示支持；摘要的 `active_run`、`delegation` 见下文“模型开子会话” |
 | POST | `/v1/sessions/exists` | 传 `{"ids":[...]}`（最多 5000 个），返回 `{"existing":[...]}`；只看文件是否存在、不读会话内容，`capabilities.session_exists` 表示支持 |
 | POST | `/v1/sessions/snapshots` | 建立 60 秒不可变会话摘要快照，返回 epoch、revision、token、总数和 workdirs；可带 `archived` |
 | GET / DELETE | `/v1/sessions/snapshots/{token}` | 按 `offset` / `limit`（最多 500）读取或释放快照；过期或不可续传返回 410 |
@@ -830,6 +831,37 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - 父子会话之间不经 @ 引用就能用 `ReadConversation` 互读：当前会话有父会话或有子会话时，每次运行都有这个工具（`options.tools` 可以为它设策略，`options.client_tools` 不能声明同名工具），`conversation_id` 传父会话或直接子会话的 K-brain 会话 id。放行按工具执行时的父子关系判断，不占 `referenced_conversations` 的 3 项上限；后台唤醒运行去掉显式引用后，父子放行仍然有效。父会话已删除时返回“会话已不可用”的工具错误。
 - 每次运行开始时，后端在系统上下文里追加一段说明：父会话的标题与 id，以及最多 20 个子会话（按更新时间从新到旧）的标题与 id。这段文字只影响本次运行，不写进历史。
 - `/v1/commands` 的内置动作多了 `child`（开子会话），由客户端处理。
+- 有 `capabilities.model_child_sessions` 时，`origin` 为 `"model"` 的子会话由模型用 `StartSession` 开出，见下一节；HTTP 创建请求仍只接受空或 `"user"`。
+
+### 模型开子会话（`capabilities.model_child_sessions: 1`）
+
+运行选项多两个字段：
+
+```json
+{"options": {"child_sessions": true, "child_session_limit": 5}}
+```
+
+- `child_sessions: true` 时，本次运行提供 `StartSession` 工具，条件是：模式为 `agent`，不在计划模式（计划模式下后端把该字段置假），当前会话的 `depth` 小于 2（孙会话没有这个工具），当前会话不是子代理会话。子代理拿不到这个工具。
+- `child_session_limit` 是“运行中的子会话数”的阈值，省略或 0 按 5，负数返回 400。运行中的子会话数 = 当前会话的直接子会话里，本后端已加载且有一轮在跑的个数（手动开的、模型开的一起数）。
+- `options.tools` 可以为 `StartSession` 设策略（不提供工具时也不报 unavailable）；`options.client_tools` 不能声明同名工具。
+
+`StartSession` 的参数：`title`（必填）、`brief`（必填，完整的任务说明，最多 20000 个字符）、`initiation`（`"instructed"` 用户在消息里要求开子会话；`"suggested"` 模型自己判断）、`reason`（`suggested` 时必填，一句话）。标题和理由里的换行等控制字符折成空格，标题最多 240 个字符，理由最多 1000 个字符。
+
+- 下面任一条成立时，`instructed` 按 `suggested` 处理：本次运行是无人值守、目标续跑轮次或唤醒运行；当前会话的 `origin` 是 `"model"`；运行中的子会话数已达阈值。
+- `suggested` 一律询问用户，不看权限模式、工具策略和记住的规则：发 `permission.requested`，`tool` 为 `StartSession`，`description` 为 `Open a child session: <title>`，带 `detail: {kind: "start_session", title, brief, reason}`，`options` 固定三项：`allow_once`（kind `allow_once`，开启）、`do_here`（kind `reject_once`，在本会话做）、`reject`（kind `reject_once`，不做）。客户端回答“在本会话做”时发 `decision: "reject"` 并带 `reason: "do_here"`；其它 `reject` 都算“不做”。没有 `suggestion`，不能“总是允许”。
+- `chat` 模式或 `approval_policy: "deny"` 下不询问，工具返回错误；无人值守运行同样返回错误（没有人能回答）。
+- 用户选“在本会话做”，工具返回 `The user wants this handled in the current conversation instead of a child session. Do the task yourself now.`；选“不做”返回 `The user declined this child session. Skip this task unless they ask again.`。两者都不建会话。
+- 开启后：建子会话（`origin: "model"`，工作目录、模型与供应商取父会话当前的），写入标题和交办记录，再启动子会话的第一轮，然后工具返回 JSON 文本 `{"session_id", "title", "status": "started", "client_request_id", "run_id"}`。`client_request_id` 固定为 `child-<session_id>-task`，客户端用它挂到这一轮。启动失败时删除刚建的子会话，工具返回错误。
+- 子会话的这一轮：提示词是 `brief`；运行选项从父会话这一轮规范化后的选项复制，`permission_mode` 为 `auto_edit`、`full_access`、`always`、`auto_review` 时改成 `normal`，`approval_policy` 固定 `ask`，`plan_mode_enabled` 置假，`client_tools`、`referenced_conversations`（及只因它们才合法的工具策略）清空，`child_sessions`、`child_session_limit`、沙箱、工作区根目录、MCP 服务器、工具策略、推理强度、搜索不变；`hook_policy`、`hook_scope_id` 沿用父运行的。这一轮与父运行脱钩：父运行结束或被停止，子会话照常运行；它不是无人值守运行，里面的审批等用户处理。降权只作用于这一轮；用户之后在子会话里发的消息按请求里带的权限模式运行。
+- 子会话第一条消息（`user.message.appended` 与历史）带 `origin: "delegated"`，不算用户发言（`authored` 为假）。这条消息在这一轮开始时就写入历史，所以子会话立即出现在会话列表里。
+- 本期子会话做完后不会回报父会话；父会话可以用 `ReadConversation` 读它。
+
+会话摘要（列表、快照、变化流的 `session`）和 `GET /v1/sessions/{id}` 新增两个字段：
+
+- `active_run: {run_id, client_request_id, awaiting_user?}`：本后端正在这个会话里跑一轮，且运行时已加载（不为填这个字段加载运行时）。`awaiting_user` 为真表示这一轮有审批、提问或 MCP 表单在等回答。压缩不算。另一个进程在跑时只有 `external_run`，两者不同时出现。一轮开始、结束，以及开始或结束等待用户时，变化流各记一次该会话的 `upsert`，`active_run` 在读取时按当时的状态算出。快照是建立时的状态。客户端可以用它在重启后挂回正在跑的一轮。
+- `delegation: {initiation, reason?, state, parent_run_id, parent_tool_call_id?, client_request_id}`：模型开的子会话才有。`state` 在交办的那一轮跑着时为 `running`，那一轮结束（完成、失败或停止）后为 `finished`，写入发生在终止事件发布之前。任务全文是子会话第一条消息，摘要里不重复。
+
+后端另把每个会话最近一次用户发起的运行所用的选项（去掉 `client_tools`、`referenced_conversations`）、模型、供应商和 hook 设置存进会话元数据（`last_run`），供后端自己启动的运行使用；唤醒运行、目标续跑轮次、无人值守运行和上面交办的那一轮不写。这一项不出现在 HTTP 响应里。
 
 ### 记住的权限规则（`capabilities.permission_rules: 1`、`readonly_auto_allow: 1`）
 
