@@ -198,6 +198,8 @@ func (rt *runtimeSession) noteRunAcceptedLocked(ctx context.Context, in protocol
 		// The user authorized referenced conversations for this message only;
 		// a wake run is not that message. Goal rounds keep them (continueGoal).
 		options.ReferencedConversations, options.Tools = nil, withoutReadConversationPolicy(in.Options)
+		// Named roles belong to the message too (Meta.NamedRoles keeps the rest).
+		options.ReferencedRoles = nil
 		if options.Tools != in.Options.Tools {
 			template.readConversation = readConversationRestriction(in.Options.Tools)
 		}

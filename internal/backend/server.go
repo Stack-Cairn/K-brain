@@ -1608,7 +1608,8 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 		clientDefs = nil
 	}
 	rt.mu.Lock()
-	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withStartSessionTool(s.withSessionReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, clientDefs), rt.agent.WorkingDir, options), rt.id, options), rt, runID, in, options))
+	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withStartSessionToolIn(ctx, s.withSessionReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, clientDefs), rt.agent.WorkingDir, options), rt.id, options), rt, runID, in, options))
+	hasStartSession := offersTool(rt.agent.RunTools, StartSessionToolName)
 	rt.mu.Unlock()
 	defer func() {
 		rt.mu.Lock()
@@ -1978,6 +1979,12 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	// refuses otherwise); the tools stay limited by options.ReadOnlyRole.
 	if role, err := s.sessionRole(rt.id); err == nil {
 		ctx = agent.WithPromptAddition(ctx, roleNote(role))
+	}
+	// Roles the user named in this message, for runs that can open them.
+	if hasStartSession {
+		if note := s.namedRolesNote(options.ReferencedRoles); note != "" {
+			ctx = agent.WithPromptAddition(ctx, note)
+		}
 	}
 	if in.ResumeMessageID != "" {
 		// Resuming a prompt whose run was stopped before any reply replaces

@@ -162,6 +162,7 @@ func cloneMeta(meta Meta) Meta {
 	}
 	meta.PendingChildReports = slices.Clone(meta.PendingChildReports)
 	meta.Role = cloneRole(meta.Role)
+	meta.NamedRoles = slices.Clone(meta.NamedRoles)
 	return meta
 }
 

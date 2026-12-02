@@ -163,6 +163,10 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 		return fail(http.StatusInternalServerError, "the session's role could not be read")
 	}
 	options.ReadOnlyRole = role.ReadOnly()
+	if !userRun(ctx) {
+		// Only the user's own message names roles.
+		options.ReferencedRoles = nil
+	}
 	in.Options = &options
 	runPolicy, err := s.runSandboxPolicy(rt.agent.SandboxPolicy, rt.agent.WorkingDir, options)
 	if err != nil {
@@ -200,6 +204,17 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 		if undo != nil {
 			rollback = undo
 		}
+	}
+	// A user run replaces the named roles before it is accepted, so no later
+	// run can use the previous message's.
+	undoNamed, err := s.recordNamedRolesLocked(ctx, rt, options)
+	if err != nil {
+		rollback()
+		return fail(http.StatusInternalServerError, err.Error())
+	}
+	if undoNamed != nil {
+		undoAdmit := rollback
+		rollback = func() { undoNamed(); undoAdmit() }
 	}
 	runID := newRunID()
 	// Stopping the run cancels with context.Canceled; the run's own end cancels

@@ -17,6 +17,7 @@ import (
 	"github.com/Stack-Cairn/K-brain/internal/approval"
 	"github.com/Stack-Cairn/K-brain/internal/permissions"
 	"github.com/Stack-Cairn/K-brain/internal/protocol"
+	"github.com/Stack-Cairn/K-brain/internal/resources"
 	"github.com/Stack-Cairn/K-brain/internal/session"
 	"github.com/Stack-Cairn/K-brain/internal/tools"
 )
@@ -85,6 +86,13 @@ func isDelegatedRun(ctx context.Context) bool {
 // neither a subagent session nor already at the deepest level that may open
 // children. It runs under rt.mu.
 func (s *Server) withStartSessionTool(extra []tools.Tool, rt *runtimeSession, runID string, in protocol.PromptRequest, options protocol.RunOptions) []tools.Tool {
+	return s.withStartSessionToolIn(context.Background(), extra, rt, runID, in, options)
+}
+
+// withStartSessionToolIn is withStartSessionTool for the run ctx. The tool's
+// description lists the enabled roles, read now, marking the session's named
+// roles when this run may use them.
+func (s *Server) withStartSessionToolIn(ctx context.Context, extra []tools.Tool, rt *runtimeSession, runID string, in protocol.PromptRequest, options protocol.RunOptions) []tools.Tool {
 	if s.store == nil || !options.ChildSessions || options.Mode != "agent" || options.PlanModeEnabled || options.ReadOnlyRole {
 		return extra
 	}
@@ -95,7 +103,12 @@ func (s *Server) withStartSessionTool(extra []tools.Tool, rt *runtimeSession, ru
 	if depth, err := s.store.Depth(rt.id); err != nil || depth >= session.MaxChildDepth-1 {
 		return extra
 	}
-	tool := startSessionToolDef()
+	roles, _ := s.enabledRoles()
+	var named []string
+	if namedRoleRun(ctx) {
+		named = namedRolesOf(meta)
+	}
+	tool := startSessionToolFor(roles, named)
 	// Subagents work for this run; opening sessions is the run's own decision.
 	tool.NoInherit = true
 	tool.Run = func(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -166,8 +179,17 @@ func (s *Server) startSessionAsksUser(ctx context.Context, rt *runtimeSession, o
 
 // startSessionInitiation is the initiation a call starts from: runs nobody is
 // watching and sessions a model opened never start a child on the model's
-// word alone.
+// word alone. A call with a role starts one at once only when the user named
+// that role (Meta.NamedRoles, from options.referenced_roles) and the run may
+// use it; the model's own "instructed" is not enough. The caller still takes
+// the role from the list before opening the child.
 func startSessionInitiation(ctx context.Context, meta session.Meta, args startSessionArgs) string {
+	if args.Role != "" {
+		if args.Initiation == startSessionInstructed && namedRoleRun(ctx) && !startSessionMustAsk(ctx) && slices.Contains(namedRolesOf(meta), args.Role) {
+			return startSessionInstructed
+		}
+		return startSessionSuggested
+	}
 	if isUnattendedRun(ctx) || runtimePromptRun(ctx) || meta.Origin == session.OriginModel || startSessionMustAsk(ctx) {
 		return startSessionSuggested
 	}
@@ -186,6 +208,8 @@ type startSessionArgs struct {
 	Brief      string
 	Initiation string
 	Reason     string
+	// Role is a role ID from /v1/roles; empty opens a child without a role.
+	Role string
 }
 
 func parseStartSessionArgs(raw json.RawMessage) (startSessionArgs, error) {
@@ -194,6 +218,7 @@ func parseStartSessionArgs(raw json.RawMessage) (startSessionArgs, error) {
 		Brief      *string `json:"brief"`
 		Initiation *string `json:"initiation"`
 		Reason     *string `json:"reason"`
+		Role       *string `json:"role"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return startSessionArgs{}, errors.New("arguments must be a JSON object with string fields")
@@ -204,8 +229,10 @@ func parseStartSessionArgs(raw json.RawMessage) (startSessionArgs, error) {
 		}
 		return strings.TrimSpace(*value)
 	}
-	out := startSessionArgs{Title: oneLine(text(in.Title)), Brief: text(in.Brief), Initiation: text(in.Initiation), Reason: oneLine(text(in.Reason))}
+	out := startSessionArgs{Title: oneLine(text(in.Title)), Brief: text(in.Brief), Initiation: text(in.Initiation), Reason: oneLine(text(in.Reason)), Role: text(in.Role)}
 	switch {
+	case out.Role != "" && !resources.ValidRoleID(out.Role):
+		return startSessionArgs{}, errors.New("role must be a role id from the list in the tool description")
 	case out.Title == "":
 		return startSessionArgs{}, errors.New("title must be a non-empty string")
 	case out.Brief == "":
@@ -258,26 +285,69 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 	if rule := s.startSessionRule(ctx, rt, options); rule.Effect == permissions.Deny {
 		return "", errors.New("denied by permission rule " + rule.Rule)
 	}
+	var role *protocol.SessionRole
+	if args.Role != "" {
+		// Checked before anything is asked or used; read again when the child
+		// is created, since the role may change while the user decides.
+		snapshot, _, err := s.startSessionRole(args.Role)
+		if err != nil {
+			return "", err
+		}
+		role = roleView(snapshot)
+	}
+	toolCallID := tools.ToolCallID(ctx)
+	if args.Role != "" {
+		// A retried call answers with the child it already opened; it neither
+		// asks nor uses the role again.
+		rt.childStart.Lock()
+		out, ok := s.startedChildForCall(rt.id, runID, toolCallID)
+		rt.childStart.Unlock()
+		if ok {
+			return out, nil
+		}
+		// Read again: a call that just finished may have used the role.
+		if meta, err = s.store.Meta(rt.id); err != nil {
+			return "", errors.New("this conversation is no longer available")
+		}
+	}
 	limit := childSessionLimit(options)
 	initiation := startSessionInitiation(ctx, meta, args)
 	if initiation == startSessionInstructed {
-		// Count, create and start under one lock so parallel calls cannot all
-		// pass the limit.
+		// Count, use the named role, create and start under one lock so
+		// parallel calls cannot all pass the limit or all use the role.
 		rt.childStart.Lock()
-		if s.runningChildSessions(rt.id) < limit {
+		if args.Role != "" {
+			if out, ok := s.startedChildForCall(rt.id, runID, toolCallID); ok {
+				rt.childStart.Unlock()
+				return out, nil
+			}
+		}
+		// A role is used only once the limit allows the child, and is not
+		// given back if creating or starting it fails.
+		if s.runningChildSessions(rt.id) < limit && (args.Role == "" || s.takeNamedRole(rt.id, args.Role)) {
 			defer rt.childStart.Unlock()
 			return s.createAndStartChild(ctx, rt, runID, in, options, args, initiation)
 		}
 		rt.childStart.Unlock()
 		initiation = startSessionSuggested
 	}
-	allowed, text, err := s.askStartSession(ctx, rt, runID, options, args)
+	allowed, text, err := s.askStartSession(ctx, rt, runID, options, args, role)
 	if err != nil || !allowed {
 		return text, err
 	}
 	rt.childStart.Lock()
 	defer rt.childStart.Unlock()
-	return s.createAndStartChild(ctx, rt, runID, in, options, args, initiation)
+	if args.Role != "" {
+		if out, ok := s.startedChildForCall(rt.id, runID, toolCallID); ok {
+			return out, nil
+		}
+	}
+	out, err := s.createAndStartChild(ctx, rt, runID, in, options, args, initiation)
+	if err == nil && args.Role != "" {
+		// The user agreed to this role: a named role is used up either way.
+		s.dropNamedRole(rt.id, args.Role)
+	}
+	return out, err
 }
 
 // startSessionRule is the remembered-rule decision for StartSession in rt.
@@ -297,7 +367,7 @@ const errPublishPermissionPrefix = "publish permission request: "
 // go through the run's permission gate: permission modes, tool policies and
 // remembered allow rules would answer for the user, and this always needs a
 // person. The caller has already applied deny rules.
-func (s *Server) askStartSession(ctx context.Context, rt *runtimeSession, runID string, options protocol.RunOptions, args startSessionArgs) (bool, string, error) {
+func (s *Server) askStartSession(ctx context.Context, rt *runtimeSession, runID string, options protocol.RunOptions, args startSessionArgs, role *protocol.SessionRole) (bool, string, error) {
 	if options.Mode == "chat" || options.ApprovalPolicy == "deny" {
 		return false, "", errors.New("this run may not ask the user to open a child session; do the task here or skip it")
 	}
@@ -311,7 +381,7 @@ func (s *Server) askStartSession(ctx context.Context, rt *runtimeSession, runID 
 		return false, "", errors.New("interactive approval requires the owning active run")
 	}
 	req := tools.GateRequest{Tool: StartSessionToolName, Description: "Open a child session: " + args.Title}
-	detail := &protocol.PermissionDetail{Kind: "start_session", Title: args.Title, Brief: args.Brief, Reason: args.Reason}
+	detail := &protocol.PermissionDetail{Kind: "start_session", Title: args.Title, Brief: args.Brief, Reason: args.Reason, Role: role}
 	decision, reason := s.waitPermission(rt, runID, req, false, ctx, permissionPrompt{options: startSessionPermissionOptions, detail: detail})
 	if err := ctx.Err(); err != nil {
 		return false, "", err
@@ -333,7 +403,9 @@ type startSessionResult struct {
 	Title           string `json:"title"`
 	Status          string `json:"status"`
 	ClientRequestID string `json:"client_request_id"`
-	RunID           string `json:"run_id"`
+	RunID           string `json:"run_id,omitempty"`
+	// Role is the child's role (capability agent_roles).
+	Role *protocol.SessionRole `json:"role,omitempty"`
 }
 
 // delegatedRequestID is the client_request_id of the run StartSession starts
@@ -358,6 +430,20 @@ func (s *Server) createAndStartChild(ctx context.Context, rt *runtimeSession, ru
 	if s.shuttingDown.Load() {
 		return "", errors.New("the backend is closing; no child session was opened")
 	}
+	var role *session.RoleSnapshot
+	if args.Role != "" {
+		// The role as it is now: deleted or disabled since the call began
+		// means no child. Its model replaces the parent's; the permissions
+		// stay those of childRunOptions, whatever the role.
+		snapshot, roleModel, err := s.startSessionRole(args.Role)
+		if err != nil {
+			return "", err
+		}
+		role = snapshot
+		if roleModel != nil {
+			model = *roleModel
+		}
+	}
 	childOptions := childRunOptions(options)
 	// childOptions is already persistable, ReadConversation policy included.
 	encoded, err := json.Marshal(childOptions)
@@ -374,6 +460,8 @@ func (s *Server) createAndStartChild(ctx context.Context, rt *runtimeSession, ru
 	}()
 	childID, err := s.store.CreateChildWith(rt.id, session.OriginModel, "", model.Model, model.Provider, func(meta *session.Meta) {
 		meta.Title = args.Title
+		// Written with the session and never changed (session.ErrRoleImmutable).
+		meta.Role = role
 		// Marked before the session is written, so no reader sees it unmarked.
 		starting = append(starting, meta.ID)
 		s.startingChildren.Store(meta.ID, true)
@@ -395,7 +483,7 @@ func (s *Server) createAndStartChild(ctx context.Context, rt *runtimeSession, ru
 		s.discardChildSession(childID)
 		return "", err
 	}
-	out, err := json.Marshal(startSessionResult{SessionID: childID, Title: args.Title, Status: "started", ClientRequestID: delegatedRequestID(childID), RunID: accepted.RunID})
+	out, err := json.Marshal(startSessionResult{SessionID: childID, Title: args.Title, Status: "started", ClientRequestID: delegatedRequestID(childID), RunID: accepted.RunID, Role: roleView(role)})
 	if err != nil {
 		return "", err
 	}
@@ -525,7 +613,9 @@ func persistableRunOptions(options protocol.RunOptions) protocol.RunOptions {
 		copied.Disabled = slices.DeleteFunc(copied.Disabled, isClientTool)
 		out.Tools = copied
 	}
-	out.ClientTools, out.ReferencedConversations = nil, nil
+	// Named roles authorize their own message only; Meta.NamedRoles carries
+	// what is left of them, never last_run or a child's options.
+	out.ClientTools, out.ReferencedConversations, out.ReferencedRoles = nil, nil, nil
 	return out
 }
 

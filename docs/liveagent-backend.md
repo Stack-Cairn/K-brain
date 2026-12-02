@@ -847,7 +847,7 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 
 `StartSession` 的参数：`title`（必填）、`brief`（必填，完整的任务说明，最多 20000 个字符）、`initiation`（`"instructed"` 用户在消息里要求开子会话；`"suggested"` 模型自己判断）、`reason`（`suggested` 时必填，一句话）。标题和理由里的换行等控制字符折成空格，Unicode 双向控制字符（U+202A–U+202E、U+2066–U+2069）去掉，标题最多 240 个字符，理由最多 1000 个字符。
 
-- 下面任一条成立时，`instructed` 按 `suggested` 处理：本次运行是无人值守、目标续跑轮次或唤醒运行；当前会话的 `origin` 是 `"model"`；运行中的子会话数已达阈值。
+- 下面任一条成立时，`instructed` 按 `suggested` 处理：本次运行是无人值守、目标续跑轮次或唤醒运行；当前会话的 `origin` 是 `"model"`；运行中的子会话数已达阈值。带 `role` 的调用另有规则，见下文“职位调度”（`capabilities.agent_roles`）。
 - 运行的 `approval_policy` 为 `"deny"`，或记住的 deny 规则命中 `StartSession` 时，两种 `initiation` 都不开子会话、不询问，工具返回错误。记住的 allow、ask 规则不起作用。
 - `suggested` 一律询问用户，不看权限模式、工具策略和记住的 allow 规则：发 `permission.requested`，`tool` 为 `StartSession`，`description` 为 `Open a child session: <title>`，带 `detail: {kind: "start_session", title, brief, reason}`，`options` 固定三项：`allow_once`（kind `allow_once`，开启）、`do_here`（kind `reject_once`，在本会话做）、`reject`（kind `reject_once`，不做）。客户端回答“在本会话做”时发 `decision: "reject"` 并带 `reason: "do_here"`；其它 `reject` 都算“不做”。没有 `suggestion`，不能“总是允许”。
 - `chat` 模式或 `approval_policy: "deny"` 下不询问，工具返回错误；无人值守运行同样返回错误（没有人能回答）。
@@ -863,7 +863,7 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - `active_run: {run_id, client_request_id, awaiting_user?}`：本后端正在这个会话里跑一轮，且运行时已加载（不为填这个字段加载运行时）。`awaiting_user` 为真表示这一轮有审批、提问或 MCP 表单在等回答。压缩不算。另一个进程在跑时只有 `external_run`，两者不同时出现。一轮开始、结束，以及开始或结束等待用户时，变化流各记一次该会话的 `upsert`，`active_run` 在读取时按当时的状态算出。快照是建立时的状态。客户端可以用它在重启后挂回正在跑的一轮。
 - `delegation: {initiation, reason?, state, parent_run_id, parent_tool_call_id?, client_request_id, started_at?}`：模型开的子会话才有。`started_at` 是子会话建立的时间（RFC 3339），较早建立的子会话没有这一项。`state` 在交办的那一轮跑着时为 `running`，那一轮结束（完成、失败或停止）后为 `finished`，这一轮的回报写进父会话的待送达队列后为 `reported`（父会话已删除时停在 `finished`），两次写入都发生在终止事件发布之前。存的是 `running`、但本后端没有这一轮（`active_run` 为空）、也没有 `external_run`、子会话不在本后端“刚建好、这一轮正在启动”的窗口里，且建立已超过 2 分钟（没有 `started_at` 时按会话的 `updated_at` 算）时，读出为 `interrupted`：跑这一轮的进程已退出，这一轮没有正常结束。这个判断只在读取时做，后端不改写磁盘上的 `running`，所以 `running` 变成 `interrupted` 时变化流不另发 `upsert`，客户端下次读取摘要时看到。被读成 `interrupted` 的那一轮如果其实还在另一个进程里跑并正常结束，记录仍写成 `finished`。客户端应把未知的 `state` 当作“不在运行”。任务全文是子会话第一条消息，摘要里不重复。
 
-后端另把每个会话最近一次用户发起的运行所用的选项（去掉 `client_tools` 及指向它们的工具策略、`referenced_conversations`；`ReadConversation` 的工具策略保留）、模型、供应商和 hook 设置存进会话元数据（`last_run`）；唤醒运行、目标续跑轮次、无人值守运行、上面交办的那一轮和子会话回报的续跑不写。读取 `last_run` 的只有子会话回报的续跑（见下一节）；唤醒运行用的是内存里的唤醒模板（见“@ 引用其他会话”一节），后端重启后模板不在了。这一项不出现在 HTTP 响应里。
+后端另把每个会话最近一次用户发起的运行所用的选项（去掉 `client_tools` 及指向它们的工具策略、`referenced_conversations`、`referenced_roles`；`ReadConversation` 的工具策略保留）、模型、供应商和 hook 设置存进会话元数据（`last_run`）；唤醒运行、目标续跑轮次、无人值守运行、上面交办的那一轮和子会话回报的续跑不写。读取 `last_run` 的只有子会话回报的续跑（见下一节）；唤醒运行用的是内存里的唤醒模板（见“@ 引用其他会话”一节），后端重启后模板不在了。这一项不出现在 HTTP 响应里。
 
 ### 子会话回报与父会话续跑（`capabilities.child_reports: 1`）
 
@@ -888,7 +888,7 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 
 - `client_request_id` 为 `childreport-<父会话 id>-<16 位十六进制>`，由这一批回报（子会话 id 与时间）算出，同一批回报总是同一个 id，重复启动按 `client_request_id` 幂等处理成同一轮。父会话 id 超过 200 字节时用它的散列代替。
 - 选项、模型、供应商、`hook_policy`、`hook_scope_id` 取父会话的 `last_run`，与用户上一次在父会话发起的运行相同，经同样的规范化：审批策略、权限模式、沙箱、工具策略（包括 `ReadConversation`）、`auto_review` 都保留，记住的 deny 规则和祖先会话的 deny 规则照常生效。`last_run` 读不出（含未知字段）或规范化失败（例如工具策略点名的工具已经不存在）时不启动，回报留在队列里；不退回默认选项。
-- 续跑不是无人值守运行：里面的审批、提问、MCP 表单等用户处理。续跑里的 AI 复审（`auto_review` 或 `aiApproval`）拿到的用户意图是一句固定说明（后端在子会话结束后自动继续、没有新的用户指示），不含回报正文；而且续跑从一开始就按“工具输出未通过复审”处理，需要审批的动作一律问用户，不由 AI 放行。续跑里 `StartSession` 的 `instructed` 一律按 `suggested` 处理（询问用户）。
+- 续跑不是无人值守运行：里面的审批、提问、MCP 表单等用户处理。续跑里的 AI 复审（`auto_review` 或 `aiApproval`）拿到的用户意图是一句固定说明（后端在子会话结束后自动继续、没有新的用户指示），不含回报正文；而且续跑从一开始就按“工具输出未通过复审”处理，需要审批的动作一律问用户，不由 AI 放行。续跑里 `StartSession` 的 `instructed` 一律按 `suggested` 处理（询问用户），唯一的例外是用户点名过、还没用掉的职位，见下文“职位调度”。
 - 续跑的用户消息（`user.message.appended` 与历史）带 `origin: "background"`，`authored` 为假，带 `child_reports`。续跑不写 `last_run`，不清除 `child_reports_held`，不重置唤醒的连续次数，也不改唤醒模板；后台子代理唤醒的 8 次上限不变。
 - 会话正忙、有排队的消息、在另一个进程里运行时，续跑不启动，回报等那一轮的工具边界或结束。
 
@@ -939,6 +939,40 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - 生效在所有启动运行的路径上（都经过同一个受理入口）：受理时从会话元数据读职位，读不出时拒绝这一轮（500）。只读时不提供任何客户端工具（`options.client_tools` 整体忽略，按来源而不是按名字：客户端工具可以取后端没用的名字，如 `grep`，执行时也不经过工具闸门）；名单外的其他工具不提供给模型（含后台进程工具），工具闸门对名单外的工具一律拒绝（`this session's role is read-only; this tool is not available`）。这条检查排在权限模式（`full_access`、`always`、`auto_edit`）、`approval_policy: "auto"`、单个工具的 `allow`、记住的允许规则和只读自动允许、沙箱放行、电脑操作的后端允许之前；名单内的工具照常受权限模式、`deny` 策略、`deny`/`ask` 规则约束，取更严的一边。`child_sessions` 在只读会话里不提供 `StartSession`。
 - 快照里的 `access` 是本版本不认识的值，或快照损坏（读出时形状不对）时，按只读处理；损坏的快照写回时保持只读。
 - 权限模式照常取运行选项里的；只读不改变它。
+
+### 职位调度（`capabilities.agent_roles: 1`）
+
+运行选项多一个字段：
+
+```json
+{"options": {"child_sessions": true, "referenced_roles": [{"id": "backend-lead"}]}}
+```
+
+- `referenced_roles` 是用户在这条消息里点名的职位，由客户端从输入框的职位提及生成，每项只有 `id`（其他字段按未知字段返回 400）。校验：原始列表至多 64 项；每个 `id` 必须是合法的职位 ID（1～64 个 `[A-Za-z0-9_-]`），否则 400；同一 `id` 只留第一项；去重后超过 8 个返回 400。
+- 职位不存在或没启用的项被丢掉，不报错，消息照常发出；后端没有职位表或职位表读不出时全部丢掉。下面任一条成立时整个列表丢掉：`child_sessions` 不为真、`mode` 为 `chat`、计划模式、当前会话是只读职位的会话。
+- 只有用户发起的运行认这个字段；唤醒、目标轮次、无人值守运行、交办运行、子会话回报续跑里一律丢掉。它不写进 `last_run`、唤醒模板和子会话的运行选项。
+
+点名授权：
+
+- 用户发起的运行被受理之前，后端用这次规范化后的点名替换会话元数据里的点名职位（`named_roles`，不出现在 HTTP 响应、摘要和变化流里）；没有点名就清空。写入失败时这一轮被拒绝（500，`could not record the roles named in this message`），上一条消息的点名不会留下来。唤醒、目标轮次、无人值守、交办运行和续跑不改它。
+- `StartSession` 带 `role`、`initiation` 为 `instructed`、这个职位在当前会话的点名职位里、本次运行是用户发起的运行或子会话回报的续跑时，直接开子会话，不询问。同一把锁里依次：确认运行中的子会话数没到阈值，把这个职位从点名职位里取走（在会话存储的跨进程锁里读磁盘上的记录），建会话并启动它的第一轮。每个点名的职位只能这样直接开一次：并发的调用（包括共用数据目录的另一个进程）只有一个取得；建会话或启动失败时不退还，这次调用返回错误。
+- 其余带 `role` 的调用都按 `suggested` 处理（询问用户）：职位没被点名（消息正文里写了 @、或模型自称 `instructed`，都不算点名）、已经用掉、`initiation` 为 `suggested`、唤醒运行、目标轮次、交办运行，以及运行中子会话数已达阈值。用户同意后开出的子会话的职位在点名职位里时，也把它取走。
+- 点名授权只属于用户发消息的那个会话：子会话和孙会话不继承。用户在模型开的子会话里发消息点名职位时，这个会话自己的这一轮和它之后的续跑可以直接开（会话 `origin` 为 `"model"` 也一样）；不带 `role` 的调用仍按“模型开子会话”一节询问。
+- 点名只免掉“询问用户”这一步，其他限制照旧，被拦下时不消耗授权：`approval_policy: "deny"`、记住的 deny 规则（含祖先会话的）返回错误；运行中子会话数达到阈值时询问；无人值守运行返回错误；`chat` 模式、计划模式、只读职位的会话、第 3 层会话、工具策略为 `deny` 的运行没有 `StartSession`。
+- AI 复审：直接开的点名调用照常经 AI 复审，复审判定需人工确认时先弹通用审批（“模型开子会话”一节）。续跑从一开始就按需人工确认处理，所以 `auto_review` 的续跑里，点名调用开子会话之前会先弹一次通用审批；续跑有人值守，审批等用户回答。不经复审的只有会询问用户的调用。
+- 重启：点名职位存在会话文件里，重启后的续跑仍然可用，各一次。读出时只认合法的职位 ID、去重、至多 8 个；读不出会话元数据时按没有点名处理。不认识这个字段的旧版本改写会话文件时会丢掉它（只会更严）。
+- 重试：同一轮里同一个工具调用 id 的带 `role` 调用再次执行时，返回已开的那个子会话（`status: "already_started"`，没有 `run_id`），不再询问，也不再消耗。
+
+`StartSession`：
+
+- 参数新增 `role`（可选，职位 ID）。职位不存在或没启用时工具返回错误，例如 `role "x" does not exist; available roles: a, b`（至多列 30 个启用的职位 ID，没有时说明没有可用职位）。职位在用户决定期间被删除或停用时不开子会话，返回同样的错误。
+- 子会话在建立它的那次写入里带上职位快照（与 `role_id` 创建的会话相同，之后不能更改）。职位配了模型时用职位的 `provider`/`model`（`reasoning` 不由后端应用），否则继承父会话当前的模型。运行选项照“模型开子会话”一节从父运行推出：职位不改变权限模式、审批策略、沙箱和工具策略。职位提示词和只读限制按“职位”一节作用于子会话的每一轮。
+- 工具结果新增 `role: {id, name, avatar?, access?}`；建议卡片的 `permission.requested` 的 `detail` 新增 `role`，形状相同。子会话的摘要带 `role`（“职位”一节），随会话创建进变化流。
+
+名册：
+
+- 有启用的职位时，`StartSession` 的说明末尾附名册，参数表里也才有 `role`；没有时说明和参数与没有这项能力时相同。每个职位一行：`- <id>: <名字> — <职责>`；本次运行可以直接开的点名职位行尾加 `[named by the user: you may open it once with initiation "instructed"]`。点名的排在前面，其余按名字排序，至多 30 行，多出的写 `(N more roles are not listed.)`。名字和职责去掉控制字符与格式字符、压成一行，名字至多 40 个字符，职责至多 200 个字符；职位提示词不进名册。名册在每一轮开始时按当时的职位表生成。没有 `StartSession` 的运行没有名册。
+- 用户发起的运行有点名（规范化之后）且这一轮有 `StartSession` 时，这一轮的系统提示附加一段，不进历史：`## Roles named by the user`，列出点名职位的名字（取自职位表，不用客户端发来的）和 id，提示用 `role` 和 `instructed` 开子会话。
 
 ### 记住的权限规则（`capabilities.permission_rules: 1`、`readonly_auto_allow: 1`）
 

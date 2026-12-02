@@ -502,12 +502,14 @@ type PermissionRequest struct {
 // PermissionDetail is the content of a prompt that is more than a command. For
 // kind "start_session" Title, Brief and Reason describe the child session the
 // model suggests; the options are allow_once (start it), do_here and reject.
-// Answer do_here with decision "reject" and reason "do_here".
+// Answer do_here with decision "reject" and reason "do_here". Role (capability
+// agent_roles) is the role the child session would work in.
 type PermissionDetail struct {
-	Kind   string `json:"kind"`
-	Title  string `json:"title,omitempty"`
-	Brief  string `json:"brief,omitempty"`
-	Reason string `json:"reason,omitempty"`
+	Kind   string       `json:"kind"`
+	Title  string       `json:"title,omitempty"`
+	Brief  string       `json:"brief,omitempty"`
+	Reason string       `json:"reason,omitempty"`
+	Role   *SessionRole `json:"role,omitempty"`
 }
 
 // PermissionPreview shows a pending file change while the user decides.
@@ -864,6 +866,10 @@ type RunOptions struct {
 	// ChildSessionLimit is the number of running child sessions at which the
 	// model must ask the user before opening another; 0 means 5.
 	ChildSessionLimit int `json:"child_session_limit,omitempty"`
+	// ReferencedRoles (capability agent_roles) are the roles the user named in
+	// this message. They let StartSession open each of them once without
+	// asking, in this run and the child report runs before the next user run.
+	ReferencedRoles []ReferencedRole `json:"referenced_roles,omitempty"`
 	// ReadOnlyRole is set by the backend for a run in a session whose role is
 	// read-only. It is never read from or written to JSON.
 	ReadOnlyRole bool `json:"-"`
@@ -876,6 +882,11 @@ type ReferencedConversation struct {
 	ID        string `json:"id"`
 	SessionID string `json:"session_id"`
 	Title     string `json:"title,omitempty"`
+}
+
+// ReferencedRole is one role from /v1/roles the user named in a message.
+type ReferencedRole struct {
+	ID string `json:"id"`
 }
 
 // PreviewCreated is an HTML preview kept for a session.

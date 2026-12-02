@@ -80,6 +80,9 @@ type Meta struct {
 	// changes afterwards (write refuses it); edits and deletion in the role
 	// table do not affect it.
 	Role *RoleSnapshot `json:"role,omitempty"`
+	// NamedRoles are the role IDs the latest user message here named that
+	// StartSession has not used yet (see SetNamedRoles and TakeNamedRole).
+	NamedRoles []string `json:"named_roles,omitempty"`
 }
 
 // Delegation states. A delegation is interrupted when its run ended without

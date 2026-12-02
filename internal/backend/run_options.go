@@ -51,7 +51,14 @@ func normalizeRunOptions(in *protocol.RunOptions, cwd string, available []tools.
 // validation and registration use the same condition.
 func (s *Server) normalizeSessionRunOptions(rt *runtimeSession, in *protocol.RunOptions, cwd string) (protocol.RunOptions, error) {
 	readable := s.readsReferencedConversations()
-	return normalizeRunOptionsWith(rt.id, readable, readable && s.hasConversationFamily(rt.id), in, cwd, rt.agent.KnownTools())
+	out, err := normalizeRunOptionsWith(rt.id, readable, readable && s.hasConversationFamily(rt.id), in, cwd, rt.agent.KnownTools())
+	if err != nil {
+		return out, err
+	}
+	// A role that is gone or disabled is dropped, not refused: the message
+	// still goes out, without that role's authorization.
+	out.ReferencedRoles = s.usableReferencedRoles(rt.id, out.ReferencedRoles)
+	return out, nil
 }
 
 // normalizeRunOptionsFor normalizes the options of a run in session sessionID, which
@@ -166,6 +173,15 @@ func normalizeRunOptionsWith(sessionID string, readable, family bool, in *protoc
 		// The run gets ReadConversation: policies may name it and a client tool may not.
 		available = append(append([]tools.Tool(nil), available...), readConversationToolDef())
 	}
+	roles, err := normalizeReferencedRoles(out.ReferencedRoles)
+	if err != nil {
+		return protocol.RunOptions{}, err
+	}
+	if !out.ChildSessions || out.Mode != "agent" {
+		// No StartSession in this run: naming a role authorizes nothing.
+		roles = nil
+	}
+	out.ReferencedRoles = roles
 	if out.ChildSessions {
 		// The run may get StartSession: policies may name it and a client tool may not.
 		available = append(append([]tools.Tool(nil), available...), startSessionToolDef())

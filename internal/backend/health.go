@@ -162,6 +162,12 @@ type healthCapabilities struct {
 	// every run gets the role's prompt, and a read-only role limits every run
 	// of its session to the read-only tools.
 	SessionRoles int `json:"session_roles"`
+	// AgentRoles is 1 where StartSession takes role (its description lists
+	// the enabled roles), runs accept options.referenced_roles, and a role
+	// the user named can be opened once without asking in that run and the
+	// child report runs before the next user run. Start-session permission
+	// details and results carry role.
+	AgentRoles int `json:"agent_roles"`
 }
 
 // healthRunSandboxV1 describes per-run sandboxing (options.sandbox). Clients
@@ -292,6 +298,7 @@ func (s *Server) health() healthResponse {
 			ModelChildSessions:          1,
 			ChildReports:                1,
 			SessionRoles:                1,
+			AgentRoles:                  1,
 		},
 		HostBridge: s.hostBridge.status(),
 	}
