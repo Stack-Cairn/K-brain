@@ -374,8 +374,13 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 		}
 		// The user agreed to the card's role; a role deleted or disabled since
 		// opens nothing.
-		if _, _, err := s.startSessionRole(args.Role); err != nil {
+		current, _, err := s.startSessionRole(args.Role)
+		if err != nil {
 			return "", fmt.Errorf("the role is no longer available, so no child session was opened: %v", err)
+		}
+		// A role made read-only while the card was open is not opened writable.
+		if current.ReadOnly() && !asked.snapshot.ReadOnly() {
+			return "", errors.New("the role became read-only after it was offered, so no child session was opened; ask again")
 		}
 	}
 	return s.createAndStartChild(ctx, rt, runID, in, options, args, initiation, asked)

@@ -2394,6 +2394,12 @@ func (s *Server) closeSession(w http.ResponseWriter, r *http.Request, id string)
 		s.holdChildReportRuns(id)
 	}
 	if rt.cancel != nil {
+		// Closing stops the run like a cancel: named roles open no more children.
+		if s.store != nil {
+			if _, err := s.store.SetNamedRoles(rt.id, nil); err != nil && !errors.Is(err, session.ErrNotFound) {
+				log.Printf("backend: clear named roles of %s: %v", rt.id, err)
+			}
+		}
 		rt.cancel()
 	}
 	// Background subagents outlive their turn, not the session: closing ends them.
