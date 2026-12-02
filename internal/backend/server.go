@@ -2366,6 +2366,12 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request, id, run strin
 	// another until someone else starts a run.
 	rt.holdWakesLocked(true, false)
 	reportRun := rt.childReportRunID == run
+	// The user stopped the work: roles named for it open no more children.
+	if s.store != nil {
+		if _, err := s.store.SetNamedRoles(rt.id, nil); err != nil && !errors.Is(err, session.ErrNotFound) {
+			log.Printf("backend: clear named roles of %s: %v", rt.id, err)
+		}
+	}
 	rt.mu.Unlock()
 	if reportRun {
 		// Held before the run ends, so its end does not start another.

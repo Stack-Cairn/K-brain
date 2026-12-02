@@ -863,7 +863,7 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - `active_run: {run_id, client_request_id, awaiting_user?}`：本后端正在这个会话里跑一轮，且运行时已加载（不为填这个字段加载运行时）。`awaiting_user` 为真表示这一轮有审批、提问或 MCP 表单在等回答。压缩不算。另一个进程在跑时只有 `external_run`，两者不同时出现。一轮开始、结束，以及开始或结束等待用户时，变化流各记一次该会话的 `upsert`，`active_run` 在读取时按当时的状态算出。快照是建立时的状态。客户端可以用它在重启后挂回正在跑的一轮。
 - `delegation: {initiation, reason?, state, parent_run_id, parent_tool_call_id?, client_request_id, started_at?}`：模型开的子会话才有。`started_at` 是子会话建立的时间（RFC 3339），较早建立的子会话没有这一项。`state` 在交办的那一轮跑着时为 `running`，那一轮结束（完成、失败或停止）后为 `finished`，这一轮的回报写进父会话的待送达队列后为 `reported`（父会话已删除时停在 `finished`），两次写入都发生在终止事件发布之前。存的是 `running`、但本后端没有这一轮（`active_run` 为空）、也没有 `external_run`、子会话不在本后端“刚建好、这一轮正在启动”的窗口里，且建立已超过 2 分钟（没有 `started_at` 时按会话的 `updated_at` 算）时，读出为 `interrupted`：跑这一轮的进程已退出，这一轮没有正常结束。这个判断只在读取时做，后端不改写磁盘上的 `running`，所以 `running` 变成 `interrupted` 时变化流不另发 `upsert`，客户端下次读取摘要时看到。被读成 `interrupted` 的那一轮如果其实还在另一个进程里跑并正常结束，记录仍写成 `finished`。客户端应把未知的 `state` 当作“不在运行”。任务全文是子会话第一条消息，摘要里不重复。
 
-后端另把每个会话最近一次用户发起的运行所用的选项（去掉 `client_tools` 及指向它们的工具策略、`referenced_conversations`、`referenced_roles`；`ReadConversation` 的工具策略保留）、模型、供应商和 hook 设置存进会话元数据（`last_run`）；唤醒运行、目标续跑轮次、无人值守运行、上面交办的那一轮和子会话回报的续跑不写。读取 `last_run` 的只有子会话回报的续跑（见下一节）；唤醒运行用的是内存里的唤醒模板（见“@ 引用其他会话”一节），后端重启后模板不在了。这一项不出现在 HTTP 响应里。
+后端另把每个会话最近一次用户发起的运行所用的选项（去掉 `client_tools` 及指向它们的工具策略、`referenced_conversations`、`referenced_roles`；`ReadConversation` 的工具策略和 `agent_roles` 保留）、模型、供应商和 hook 设置存进会话元数据（`last_run`）；唤醒运行、目标续跑轮次、无人值守运行、上面交办的那一轮和子会话回报的续跑不写。读取 `last_run` 的只有子会话回报的续跑（见下一节）；唤醒运行用的是内存里的唤醒模板（见“@ 引用其他会话”一节），后端重启后模板不在了。这一项不出现在 HTTP 响应里。
 
 ### 子会话回报与父会话续跑（`capabilities.child_reports: 1`）
 
@@ -921,7 +921,7 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - 职位：`{id, name, description, prompt, enabled, avatar?: {glyph, color}, model?: {provider, model, reasoning?}, access?}`。校验：`id` 为 1～64 个 `[A-Za-z0-9_-]`，唯一；`name` 去掉首尾空白后 1～40 个字符，不含控制字符和格式字符（双向控制、零宽字符）；`description` 至多 200 个字符、`prompt` 至多 20000 个字符，除换行和制表符外不含控制字符；`access` 只能是空、`default`、`readonly`；`avatar.color` 是 `gray`、`red`、`orange`、`yellow`、`green`、`teal`、`blue`、`purple` 之一，`avatar.glyph` 1～8 个字符（至多 32 字节），只允许零宽连接符这一个格式字符；`model.model` 必填，`model.reasoning` 为空或 `off|minimal|low|medium|high|xhigh|max`。至多 128 个职位，可以同时启用多个。请求体上限 16 MiB，未知字段返回 400。
 - `revision` 每次写入加一。`baseRevision` 给出时必须等于当前修订号。错误响应不带文件路径等原始文件系统错误（500 只回“读写失败”，详情写日志）。
 - 共用一个数据目录的多个后端进程：每次读写都在 `roles.json.lock` 的跨进程文件锁里读取磁盘上的最新文件，写入先写临时文件再改名；并发的同 ID 创建只有一个成功，其余 409；并发删除只有一个成功，其余 404。
-- 单个职位条目不合本版本的校验（例如新版本加的 `access` 值或颜色、重复的 ID）时，只有这一条不可用：`GET` 和按 ID 取职位都不出现它（记日志），用它的 ID 创建会话返回 400，其余职位照常。写入（创建、修改、删除别的职位、整体替换）把它的原始 JSON 原样留在文件里，排在其他职位后面；`DELETE /v1/roles/{id}` 能删掉它，整体替换里带同 ID 的职位时由新条目取代它，`POST` 用它的 ID 返回 409。128 个的上限把它也算进去（已经超限的表仍可以删减）。
+- 单个职位条目不合本版本的校验（例如新版本加的 `access` 值或颜色、重复的 ID），或带有本版本不认识的字段（包括 `avatar`、`model` 里的字段）时，只有这一条不可用：`GET` 和按 ID 取职位都不出现它（记日志），用它的 ID 创建会话返回 400，其余职位照常。写入（创建、修改、删除别的职位、整体替换）把它的原始 JSON 原样留在文件里，排在其他职位后面；`DELETE /v1/roles/{id}` 能删掉它，整体替换里带同 ID 的职位时由新条目取代它，`POST` 用它的 ID 返回 409。128 个的上限把它也算进去（已经超限的表仍可以删减）。新版本给职位加了字段时，这个职位在旧版本里因此不可见、不能用：这是有意的偏严，旧版本不会在不知道新限制的情况下使用它，也不会在改写文件时丢掉新字段。
 - `roles.json` 读不出（不是 JSON、顶层形状不对、超过 32 MiB）时：`GET` 返回空表、修订号 0（记日志）；按 ID 取职位（创建会话时）返回 500；下一次写入先把它改名为 `roles.json.corrupt-<UTC 时间>`，写入一张修订号取当前毫秒时间的空表，再执行这次写入（`baseRevision` 按 0 比较）。坏文件里的职位不恢复。已有会话的职位快照不受影响。
 
 会话：
@@ -942,21 +942,25 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 
 ### 职位调度（`capabilities.agent_roles: 1`）
 
-运行选项多一个字段：
+运行选项多两个字段：
 
 ```json
-{"options": {"child_sessions": true, "referenced_roles": [{"id": "backend-lead"}]}}
+{"options": {"child_sessions": true, "agent_roles": true, "referenced_roles": [{"id": "backend-lead"}]}}
 ```
 
+- `agent_roles`（布尔，可省略）是客户端的声明：它能在建议卡片上显示 `detail.role`。LiveAgent 只在能显示职位卡片时才发这一位；只看 `capabilities.agent_roles` 不够，必须客户端自己也支持。这一位为真时，`StartSession` 才有 `role` 参数和名册、`referenced_roles` 才被接受、才注入点名提示。为假或省略时：`referenced_roles` 整个忽略（不校验、不报 400），这一轮的用户运行照常清空点名职位；工具参数表里没有 `role`、说明里没有名册；模型仍在参数里写了 `role` 时按未知参数处理，工具返回错误 `unknown argument "role": this run cannot assign roles; leave role out`，不询问、不开子会话。没升级的客户端连上这一版后端，行为与没有职位调度时一致。
+- `agent_roles` 随 `last_run` 落盘，子会话回报的续跑沿用用户上一轮的声明；唤醒模板同样沿用。子会话（模型开的）的运行选项不带它：子会话里能不能用职位，由在子会话里发消息的那个客户端自己的声明决定。
 - `referenced_roles` 是用户在这条消息里点名的职位，由客户端从输入框的职位提及生成，每项只有 `id`（其他字段按未知字段返回 400）。校验：原始列表至多 64 项；每个 `id` 必须是合法的职位 ID（1～64 个 `[A-Za-z0-9_-]`），否则 400；同一 `id` 只留第一项；去重后超过 8 个返回 400。
 - 职位不存在或没启用的项被丢掉，不报错，消息照常发出；后端没有职位表或职位表读不出时全部丢掉。下面任一条成立时整个列表丢掉：`child_sessions` 不为真、`mode` 为 `chat`、计划模式、当前会话是只读职位的会话。
-- 只有用户发起的运行认这个字段；唤醒、目标轮次、无人值守运行、交办运行、子会话回报续跑里一律丢掉。它不写进 `last_run`、唤醒模板和子会话的运行选项。
+- 只有用户发起的运行认这个字段；唤醒、目标轮次、无人值守运行、交办运行、子会话回报续跑里一律丢掉。它不写进 `last_run`、唤醒模板和子会话的运行选项。`/goal set`、`/goal resume` 的第一轮带着用户消息，按用户发起的运行处理：可以设置点名职位，也可以用；之后的目标轮次不能用（按目标轮次处理）。
 
 点名授权：
 
 - 用户发起的运行被受理之前，后端用这次规范化后的点名替换会话元数据里的点名职位（`named_roles`，不出现在 HTTP 响应、摘要和变化流里）；没有点名就清空。写入失败时这一轮被拒绝（500，`could not record the roles named in this message`），上一条消息的点名不会留下来。唤醒、目标轮次、无人值守、交办运行和续跑不改它。
 - `StartSession` 带 `role`、`initiation` 为 `instructed`、这个职位在当前会话的点名职位里、本次运行是用户发起的运行或子会话回报的续跑时，直接开子会话，不询问。同一把锁里依次：确认运行中的子会话数没到阈值，把这个职位从点名职位里取走（在会话存储的跨进程锁里读磁盘上的记录），建会话并启动它的第一轮。每个点名的职位只能这样直接开一次：并发的调用（包括共用数据目录的另一个进程）只有一个取得；建会话或启动失败时不退还，这次调用返回错误。
-- 其余带 `role` 的调用都按 `suggested` 处理（询问用户）：职位没被点名（消息正文里写了 @、或模型自称 `instructed`，都不算点名）、已经用掉、`initiation` 为 `suggested`、唤醒运行、目标轮次、交办运行，以及运行中子会话数已达阈值。用户同意后开出的子会话的职位在点名职位里时，也把它取走。
+- 其余带 `role` 的调用都按 `suggested` 处理（询问用户）：职位没被点名（消息正文里写了 @、或模型自称 `instructed`，都不算点名）、已经用掉、`initiation` 为 `suggested`、唤醒运行、目标轮次、交办运行，以及运行中子会话数已达阈值。
+- 带 `role` 的询问只要得到了用户的回答（同意、拒绝、在本会话做），就把这个职位从点名职位里取走，之后模型再用同一职位调用都要询问；没有得到回答（运行被停止、无人值守报错、请求发不出去）时不取走。达到阈值转成询问、再被拒绝的情况相同。
+- 用户停止一轮运行（`POST .../runs/{run_id}/cancel`，任何种类的运行）时清空这个会话的点名职位：之后到达的子会话回报续跑里，带 `role` 的调用都要询问。运行自然结束不清空。
 - 点名授权只属于用户发消息的那个会话：子会话和孙会话不继承。用户在模型开的子会话里发消息点名职位时，这个会话自己的这一轮和它之后的续跑可以直接开（会话 `origin` 为 `"model"` 也一样）；不带 `role` 的调用仍按“模型开子会话”一节询问。
 - 点名只免掉“询问用户”这一步，其他限制照旧，被拦下时不消耗授权：`approval_policy: "deny"`、记住的 deny 规则（含祖先会话的）返回错误；运行中子会话数达到阈值时询问；无人值守运行返回错误；`chat` 模式、计划模式、只读职位的会话、第 3 层会话、工具策略为 `deny` 的运行没有 `StartSession`。
 - AI 复审：直接开的点名调用照常经 AI 复审，复审判定需人工确认时先弹通用审批（“模型开子会话”一节）。续跑从一开始就按需人工确认处理，所以 `auto_review` 的续跑里，点名调用开子会话之前会先弹一次通用审批；续跑有人值守，审批等用户回答。不经复审的只有会询问用户的调用。
@@ -965,14 +969,15 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 
 `StartSession`：
 
-- 参数新增 `role`（可选，职位 ID）。职位不存在或没启用时工具返回错误，例如 `role "x" does not exist; available roles: a, b`（至多列 30 个启用的职位 ID，没有时说明没有可用职位）。职位在用户决定期间被删除或停用时不开子会话，返回同样的错误。
+- 参数新增 `role`（可选，职位 ID）。职位不存在或没启用时工具返回错误，例如 `role "x" does not exist; available roles: a, b`（至多列 30 个启用的职位 ID，没有时说明没有可用职位）。
+- 询问时卡片上的职位就是用户同意的内容：询问前读一次职位表取快照，用户同意后用这一份快照建子会话（名字、头像、提示词、模型、`access`），不再按当时的职位表重新取，所以用户决定期间对职位的修改不影响这个子会话。唯一例外：同意时职位已被删除或停用，不开子会话，工具返回错误 `the role is no longer available, so no child session was opened: ...`。点名直接开的调用没有等待用户的窗口，在启动锁里读一次职位表。
 - 子会话在建立它的那次写入里带上职位快照（与 `role_id` 创建的会话相同，之后不能更改）。职位配了模型时用职位的 `provider`/`model`（`reasoning` 不由后端应用），否则继承父会话当前的模型。运行选项照“模型开子会话”一节从父运行推出：职位不改变权限模式、审批策略、沙箱和工具策略。职位提示词和只读限制按“职位”一节作用于子会话的每一轮。
 - 工具结果新增 `role: {id, name, avatar?, access?}`；建议卡片的 `permission.requested` 的 `detail` 新增 `role`，形状相同。子会话的摘要带 `role`（“职位”一节），随会话创建进变化流。
 
 名册：
 
-- 有启用的职位时，`StartSession` 的说明末尾附名册，参数表里也才有 `role`；没有时说明和参数与没有这项能力时相同。每个职位一行：`- <id>: <名字> — <职责>`；本次运行可以直接开的点名职位行尾加 `[named by the user: you may open it once with initiation "instructed"]`。点名的排在前面，其余按名字排序，至多 30 行，多出的写 `(N more roles are not listed.)`。名字和职责去掉控制字符与格式字符、压成一行，名字至多 40 个字符，职责至多 200 个字符；职位提示词不进名册。名册在每一轮开始时按当时的职位表生成。没有 `StartSession` 的运行没有名册。
-- 用户发起的运行有点名（规范化之后）且这一轮有 `StartSession` 时，这一轮的系统提示附加一段，不进历史：`## Roles named by the user`，列出点名职位的名字（取自职位表，不用客户端发来的）和 id，提示用 `role` 和 `instructed` 开子会话。
+- 运行选项带 `agent_roles: true` 且有启用的职位时，`StartSession` 的说明末尾附名册，参数表里也才有 `role`；没有时说明和参数与没有这项能力时相同。每个职位一行：`- <id>: <名字> — <职责>`；本次运行可以直接开的点名职位行尾加 `[named by the user: you may open it once with initiation "instructed"]`。点名的排在前面，其余按名字排序，至多 30 行，多出的写 `(N more roles are not listed.)`。名字和职责去掉控制字符与格式字符、压成一行，名字至多 40 个字符，职责至多 200 个字符；职位提示词不进名册。名册在每一轮开始时按当时的职位表生成。没有 `StartSession` 的运行没有名册。
+- 用户发起的运行带 `agent_roles: true`、有点名（规范化之后）且这一轮有 `StartSession` 时，这一轮的系统提示附加一段，不进历史：`## Roles named by the user`，列出点名职位的名字（取自职位表，不用客户端发来的）和 id，提示用 `role` 和 `instructed` 开子会话。
 
 ### 记住的权限规则（`capabilities.permission_rules: 1`、`readonly_auto_allow: 1`）
 

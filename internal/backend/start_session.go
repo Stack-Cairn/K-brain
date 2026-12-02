@@ -103,10 +103,14 @@ func (s *Server) withStartSessionToolIn(ctx context.Context, extra []tools.Tool,
 	if depth, err := s.store.Depth(rt.id); err != nil || depth >= session.MaxChildDepth-1 {
 		return extra
 	}
-	roles, _ := s.enabledRoles()
+	// Roles only for clients that show them on the card (options.agent_roles).
+	var roles []resources.Role
 	var named []string
-	if namedRoleRun(ctx) {
-		named = namedRolesOf(meta)
+	if options.AgentRoles {
+		roles, _ = s.enabledRoles()
+		if namedRoleRun(ctx) {
+			named = namedRolesOf(meta)
+		}
 	}
 	tool := startSessionToolFor(roles, named)
 	// Subagents work for this run; opening sessions is the run's own decision.
@@ -115,7 +119,7 @@ func (s *Server) withStartSessionToolIn(ctx context.Context, extra []tools.Tool,
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		args, err := parseStartSessionArgs(raw)
+		args, err := parseStartSessionArgsFor(raw, options.AgentRoles)
 		if err != nil {
 			return "", err
 		}
@@ -163,7 +167,7 @@ func startSessionMustAsk(ctx context.Context) bool {
 // a child at all (bad arguments, a missing session) count as asking: they have
 // no effect to review.
 func (s *Server) startSessionAsksUser(ctx context.Context, rt *runtimeSession, options protocol.RunOptions, raw json.RawMessage) bool {
-	args, err := parseStartSessionArgs(raw)
+	args, err := parseStartSessionArgsFor(raw, options.AgentRoles)
 	if err != nil {
 		return true
 	}
@@ -213,6 +217,12 @@ type startSessionArgs struct {
 }
 
 func parseStartSessionArgs(raw json.RawMessage) (startSessionArgs, error) {
+	return parseStartSessionArgsFor(raw, true)
+}
+
+// parseStartSessionArgsFor refuses "role" in a run without agent_roles: the
+// tool has no such argument there.
+func parseStartSessionArgsFor(raw json.RawMessage, roles bool) (startSessionArgs, error) {
 	var in struct {
 		Title      *string `json:"title"`
 		Brief      *string `json:"brief"`
@@ -222,6 +232,9 @@ func parseStartSessionArgs(raw json.RawMessage) (startSessionArgs, error) {
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return startSessionArgs{}, errors.New("arguments must be a JSON object with string fields")
+	}
+	if !roles && in.Role != nil {
+		return startSessionArgs{}, errors.New(`unknown argument "role": this run cannot assign roles; leave role out`)
 	}
 	text := func(value *string) string {
 		if value == nil {
@@ -285,15 +298,15 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 	if rule := s.startSessionRule(ctx, rt, options); rule.Effect == permissions.Deny {
 		return "", errors.New("denied by permission rule " + rule.Rule)
 	}
-	var role *protocol.SessionRole
+	var asked roleChoice
 	if args.Role != "" {
-		// Checked before anything is asked or used; read again when the child
-		// is created, since the role may change while the user decides.
-		snapshot, _, err := s.startSessionRole(args.Role)
+		// Checked before anything is asked or used. A card shows this snapshot,
+		// and a child the user agrees to opens with it.
+		snapshot, model, err := s.startSessionRole(args.Role)
 		if err != nil {
 			return "", err
 		}
-		role = roleView(snapshot)
+		asked = roleChoice{snapshot: snapshot, model: model}
 	}
 	toolCallID := tools.ToolCallID(ctx)
 	if args.Role != "" {
@@ -322,18 +335,36 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 				return out, nil
 			}
 		}
+		// No one waits here, so the role is read once, under the lock.
+		var direct roleChoice
+		if args.Role != "" {
+			snapshot, model, err := s.startSessionRole(args.Role)
+			if err != nil {
+				rt.childStart.Unlock()
+				return "", err
+			}
+			direct = roleChoice{snapshot: snapshot, model: model}
+		}
 		// A role is used only once the limit allows the child, and is not
 		// given back if creating or starting it fails.
 		if s.runningChildSessions(rt.id) < limit && (args.Role == "" || s.takeNamedRole(rt.id, args.Role)) {
 			defer rt.childStart.Unlock()
-			return s.createAndStartChild(ctx, rt, runID, in, options, args, initiation)
+			return s.createAndStartChild(ctx, rt, runID, in, options, args, initiation, direct)
 		}
 		rt.childStart.Unlock()
 		initiation = startSessionSuggested
 	}
-	allowed, text, err := s.askStartSession(ctx, rt, runID, options, args, role)
-	if err != nil || !allowed {
+	allowed, text, err := s.askStartSession(ctx, rt, runID, options, args, roleView(asked.snapshot))
+	if err != nil {
+		// Not answered (stopped, unattended, not published): the role stays named.
 		return text, err
+	}
+	if args.Role != "" {
+		// The user answered a card for this role, yes or no: its naming is used up.
+		s.dropNamedRole(rt.id, args.Role)
+	}
+	if !allowed {
+		return text, nil
 	}
 	rt.childStart.Lock()
 	defer rt.childStart.Unlock()
@@ -341,13 +372,19 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 		if out, ok := s.startedChildForCall(rt.id, runID, toolCallID); ok {
 			return out, nil
 		}
+		// The user agreed to the card's role; a role deleted or disabled since
+		// opens nothing.
+		if _, _, err := s.startSessionRole(args.Role); err != nil {
+			return "", fmt.Errorf("the role is no longer available, so no child session was opened: %v", err)
+		}
 	}
-	out, err := s.createAndStartChild(ctx, rt, runID, in, options, args, initiation)
-	if err == nil && args.Role != "" {
-		// The user agreed to this role: a named role is used up either way.
-		s.dropNamedRole(rt.id, args.Role)
-	}
-	return out, err
+	return s.createAndStartChild(ctx, rt, runID, in, options, args, initiation, asked)
+}
+
+// roleChoice is the role a child opens with: its snapshot and its model.
+type roleChoice struct {
+	snapshot *session.RoleSnapshot
+	model    *protocol.ModelRef
 }
 
 // startSessionRule is the remembered-rule decision for StartSession in rt.
@@ -412,9 +449,9 @@ type startSessionResult struct {
 // in the child session; clients attach to it.
 func delegatedRequestID(childID string) string { return "child-" + childID + "-task" }
 
-// createAndStartChild creates the child session and starts its run. The caller
-// holds rt.childStart.
-func (s *Server) createAndStartChild(ctx context.Context, rt *runtimeSession, runID string, in protocol.PromptRequest, options protocol.RunOptions, args startSessionArgs, initiation string) (string, error) {
+// createAndStartChild creates the child session and starts its run, with the
+// role the caller resolved. The caller holds rt.childStart.
+func (s *Server) createAndStartChild(ctx context.Context, rt *runtimeSession, runID string, in protocol.PromptRequest, options protocol.RunOptions, args startSessionArgs, initiation string, choice roleChoice) (string, error) {
 	// The parent run may have been stopped while the user decided.
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -430,19 +467,11 @@ func (s *Server) createAndStartChild(ctx context.Context, rt *runtimeSession, ru
 	if s.shuttingDown.Load() {
 		return "", errors.New("the backend is closing; no child session was opened")
 	}
-	var role *session.RoleSnapshot
-	if args.Role != "" {
-		// The role as it is now: deleted or disabled since the call began
-		// means no child. Its model replaces the parent's; the permissions
-		// stay those of childRunOptions, whatever the role.
-		snapshot, roleModel, err := s.startSessionRole(args.Role)
-		if err != nil {
-			return "", err
-		}
-		role = snapshot
-		if roleModel != nil {
-			model = *roleModel
-		}
+	// The role's model replaces the parent's; the permissions stay those of
+	// childRunOptions, whatever the role.
+	role := choice.snapshot
+	if choice.model != nil {
+		model = *choice.model
 	}
 	childOptions := childRunOptions(options)
 	// childOptions is already persistable, ReadConversation policy included.
@@ -578,6 +607,8 @@ func childRunOptions(parent protocol.RunOptions) protocol.RunOptions {
 		out.ApprovalPolicy = "deny"
 	}
 	out.PlanModeEnabled = false
+	// Roles in a child come from its own user's runs, not the parent's client.
+	out.AgentRoles = false
 	out.WorkspaceRoots = slices.Clone(parent.WorkspaceRoots)
 	out.MCPServerIDs = slices.Clone(parent.MCPServerIDs)
 	if parent.Sandbox != nil {

@@ -24,7 +24,10 @@ import (
 // "instructed" opens the child without asking, once per role, in that run and
 // the child report runs that follow it. The next user run replaces the list.
 // Every other limit on StartSession still applies; naming a role only skips
-// the question to the user.
+// the question to the user. A user's answer to a card for a role (yes or no)
+// uses its naming up, and stopping a run clears the list. All of this needs
+// options.agent_roles: without it StartSession has no role argument or
+// roster and referenced_roles is ignored.
 
 const (
 	// maxReferencedRoles bounds the roles one message may name.
@@ -165,8 +168,8 @@ func (s *Server) takeNamedRole(sessionID, role string) bool {
 	return taken
 }
 
-// dropNamedRole removes role from the named roles once a child with it was
-// opened after the user agreed to it.
+// dropNamedRole removes role from the named roles once the user answered a
+// card for it, whatever the answer.
 func (s *Server) dropNamedRole(sessionID, role string) {
 	if _, err := s.store.TakeNamedRole(sessionID, role); err != nil {
 		log.Printf("backend: drop named role %s of %s: %v", role, sessionID, err)

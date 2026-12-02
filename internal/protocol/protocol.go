@@ -866,9 +866,15 @@ type RunOptions struct {
 	// ChildSessionLimit is the number of running child sessions at which the
 	// model must ask the user before opening another; 0 means 5.
 	ChildSessionLimit int `json:"child_session_limit,omitempty"`
+	// AgentRoles (capability agent_roles) says the client shows the role on a
+	// start-session card. Only then does StartSession take "role" and list the
+	// roles, and only then are referenced_roles used. It is kept in last_run,
+	// so child report runs follow it; a child session's options never carry it.
+	AgentRoles bool `json:"agent_roles,omitempty"`
 	// ReferencedRoles (capability agent_roles) are the roles the user named in
 	// this message. They let StartSession open each of them once without
 	// asking, in this run and the child report runs before the next user run.
+	// Ignored unless agent_roles is set.
 	ReferencedRoles []ReferencedRole `json:"referenced_roles,omitempty"`
 	// ReadOnlyRole is set by the backend for a run in a session whose role is
 	// read-only. It is never read from or written to JSON.

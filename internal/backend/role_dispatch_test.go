@@ -212,7 +212,7 @@ func referenced(ids ...string) []protocol.ReferencedRole {
 }
 
 func dispatchOptions(ids ...string) *protocol.RunOptions {
-	return &protocol.RunOptions{ChildSessions: true, ReferencedRoles: referenced(ids...)}
+	return &protocol.RunOptions{ChildSessions: true, AgentRoles: true, ReferencedRoles: referenced(ids...)}
 }
 
 func roleArgs(title, initiation, role string) string {
@@ -291,7 +291,7 @@ func (f *dispatchFixture) directStart(t *testing.T, ctx context.Context, id, cal
 	}
 	defer f.backend.releaseRuntime(rt)
 	if in == nil {
-		in = &protocol.RunOptions{ChildSessions: true}
+		in = &protocol.RunOptions{ChildSessions: true, AgentRoles: true}
 	}
 	options, err := f.backend.normalizeSessionRunOptions(rt, in, rt.agent.WorkingDir)
 	if err != nil {
@@ -508,7 +508,7 @@ func TestReferencedRolesNormalization(t *testing.T) {
 		t.Fatalf("bad id = %d %s", status, raw)
 	}
 	unknownField := map[string]any{"conversation_id": parent.ID, "client_request_id": "unknown-field", "prompt": "please work",
-		"options": map[string]any{"child_sessions": true, "referenced_roles": []map[string]string{{"id": "beta", "name": "Beta"}}}}
+		"options": map[string]any{"child_sessions": true, "agent_roles": true, "referenced_roles": []map[string]string{{"id": "beta", "name": "Beta"}}}}
 	if resp := postJSON(t, http.DefaultClient, f.base+"/v1/sessions/"+parent.ID+"/runs", unknownField, nil); resp.StatusCode != http.StatusBadRequest {
 		resp.Body.Close()
 		t.Fatalf("unknown field = %d", resp.StatusCode)
@@ -540,10 +540,10 @@ func TestReferencedRolesNormalization(t *testing.T) {
 	}
 	// Without StartSession in the run, naming authorizes nothing.
 	for i, options := range []*protocol.RunOptions{
-		{ReferencedRoles: referenced("beta")},
-		{ChildSessions: true, Mode: "chat", ReferencedRoles: referenced("beta")},
-		{ChildSessions: true, PlanModeEnabled: true, ReferencedRoles: referenced("beta")},
-		{ChildSessions: true, PermissionMode: permissions.Plan, ReferencedRoles: referenced("beta")},
+		{AgentRoles: true, ReferencedRoles: referenced("beta")},
+		{ChildSessions: true, AgentRoles: true, Mode: "chat", ReferencedRoles: referenced("beta")},
+		{ChildSessions: true, AgentRoles: true, PlanModeEnabled: true, ReferencedRoles: referenced("beta")},
+		{ChildSessions: true, AgentRoles: true, PermissionMode: permissions.Plan, ReferencedRoles: referenced("beta")},
 	} {
 		accepted := f.start(t, parent.ID, fmt.Sprintf("no-tool-%d", i), "please work", options)
 		waitForRunTerminal(t, f.base, parent.ID, accepted.RunID)
@@ -584,7 +584,7 @@ func TestRoleDispatchUserRunNoteAndNamedRoles(t *testing.T) {
 		}
 	}
 	// A later user message without names clears them and has no note.
-	accepted = f.start(t, parent.ID, "user-2", "please work more", &protocol.RunOptions{ChildSessions: true})
+	accepted = f.start(t, parent.ID, "user-2", "please work more", &protocol.RunOptions{ChildSessions: true, AgentRoles: true})
 	waitForRunTerminal(t, f.base, parent.ID, accepted.RunID)
 	if named := f.namedRoles(t, parent.ID); len(named) != 0 {
 		t.Fatalf("named after the next message = %v", named)
@@ -675,7 +675,7 @@ func TestRoleDispatchNextUserMessageEndsTheAuthorization(t *testing.T) {
 	if named := f.namedRoles(t, parent.ID); !slices.Equal(named, []string{"alpha"}) {
 		t.Fatalf("named = %v", named)
 	}
-	accepted = f.start(t, parent.ID, "user-2", "second message", &protocol.RunOptions{ChildSessions: true})
+	accepted = f.start(t, parent.ID, "user-2", "second message", &protocol.RunOptions{ChildSessions: true, AgentRoles: true})
 	waitForRunTerminal(t, f.base, parent.ID, accepted.RunID)
 	if named := f.namedRoles(t, parent.ID); len(named) != 0 {
 		t.Fatalf("named after a message without names = %v", named)
@@ -708,17 +708,18 @@ func TestRoleDispatchModelOpenedChildDoesNotInherit(t *testing.T) {
 	f.start(t, parent.ID, "user-1", "please work", dispatchOptions("alpha"))
 	children := f.waitChildren(t, parent.ID, 1)
 	child := children[0]
-	var request protocol.PermissionRequest
-	waitUntil(t, "the child to ask", func() bool {
-		var asked bool
-		request, asked = pendingPermission(f.backend, child.ID)
-		return asked
+	// A model-opened child's options never carry agent_roles: its StartSession
+	// has no role argument, so the call is refused and nobody is asked.
+	waitUntil(t, "the child's call to be refused", func() bool {
+		if request, asked := pendingPermission(f.backend, child.ID); asked {
+			t.Fatalf("the child asked: %+v", request.Detail)
+		}
+		return slices.ContainsFunc(model.startResults(), func(r string) bool { return strings.Contains(r, `unknown argument "role"`) })
 	})
-	if request.Detail == nil || request.Detail.Role == nil || request.Detail.Role.ID != "alpha" {
-		t.Fatalf("child prompt = %+v", request.Detail)
-	}
-	answerPermission(t, f.base, child.ID, request.PermissionID, "reject", "")
 	settle(t, f.backend)
+	if meta, err := f.store.Meta(child.ID); err != nil || meta.LastRun == nil || strings.Contains(string(meta.LastRun.Options), "agent_roles") {
+		t.Fatalf("child last_run = %+v %v", meta.LastRun, err)
+	}
 	if grandchildren := childrenOf(t, f.store, child.ID); len(grandchildren) != 0 {
 		t.Fatalf("grandchild opened: %+v", grandchildren)
 	}
@@ -828,9 +829,9 @@ func TestRoleDispatchOnlyReferencedRolesAuthorize(t *testing.T) {
 		name, prompt string
 		options      *protocol.RunOptions
 	}{
-		{"mention in the text", "please ask @Alpha [role: Alpha Lead](role:alpha) to work", &protocol.RunOptions{ChildSessions: true}},
+		{"mention in the text", "please ask @Alpha [role: Alpha Lead](role:alpha) to work", &protocol.RunOptions{ChildSessions: true, AgentRoles: true}},
 		{"another role named", "please work", dispatchOptions("beta")},
-		{"old client", "please work", &protocol.RunOptions{ChildSessions: true}},
+		{"nothing named", "please work", &protocol.RunOptions{ChildSessions: true, AgentRoles: true}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1071,7 +1072,7 @@ func TestRoleDispatchPrecedence(t *testing.T) {
 		want    string
 	}{
 		{"approval policy deny", func(t *testing.T, f *dispatchFixture, parent protocol.Session) (string, context.Context, *protocol.RunOptions) {
-			return parent.ID, context.Background(), &protocol.RunOptions{ChildSessions: true, ApprovalPolicy: "deny"}
+			return parent.ID, context.Background(), &protocol.RunOptions{ChildSessions: true, AgentRoles: true, ApprovalPolicy: "deny"}
 		}, "approval policy denies"},
 		{"remembered deny rule", func(t *testing.T, f *dispatchFixture, parent protocol.Session) (string, context.Context, *protocol.RunOptions) {
 			addSessionRule(t, f.base, parent.ID, StartSessionToolName, "deny")
@@ -1111,7 +1112,7 @@ func TestRoleDispatchPrecedence(t *testing.T) {
 		f := newDispatchFixture(t, model)
 		f.addRoles(t)
 		parent := createTestSession(t, f.base)
-		limit := &protocol.RunOptions{ChildSessions: true, ChildSessionLimit: 1}
+		limit := &protocol.RunOptions{ChildSessions: true, AgentRoles: true, ChildSessionLimit: 1}
 		if _, err := f.directStart(t, context.Background(), parent.ID, "busy", limit, roleArgs("Busy", startSessionInstructed, "")); err != nil {
 			t.Fatal(err)
 		}
@@ -1182,7 +1183,7 @@ func TestRoleDispatchPrecedence(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.backend.releaseRuntime(rt)
-		options := protocol.RunOptions{ChildSessions: true, Mode: "agent"}
+		options := protocol.RunOptions{ChildSessions: true, AgentRoles: true, Mode: "agent"}
 		for _, tc := range []struct {
 			ctx  context.Context
 			args string
@@ -1228,7 +1229,7 @@ func TestRoleDispatchChildOptionsNotWiderThanParent(t *testing.T) {
 	// No sandbox here: this machine may not enforce one (childRunOptions
 	// keeps it, see TestChildRunOptionsCapPermissions).
 	in := &protocol.RunOptions{
-		ChildSessions: true, PermissionMode: permissions.FullAccess, ApprovalPolicy: "auto",
+		ChildSessions: true, AgentRoles: true, PermissionMode: permissions.FullAccess, ApprovalPolicy: "auto",
 		Tools: &protocol.ToolSelection{Policies: map[string]string{"Bash": "deny"}},
 	}
 	out, err := f.directStart(t, context.Background(), parent.ID, "call-1", in, roleArgs("Capped", startSessionInstructed, "alpha"))

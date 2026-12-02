@@ -305,7 +305,7 @@ func TestStartSessionRefusedDuringShutdown(t *testing.T) {
 	backend.shuttingDown.Store(true)
 	defer backend.shuttingDown.Store(false)
 	out, err := backend.createAndStartChild(context.Background(), rt, "run-x", protocol.PromptRequest{}, options,
-		startSessionArgs{Title: "t", Brief: startSessionTask + "t", Initiation: startSessionInstructed}, startSessionInstructed)
+		startSessionArgs{Title: "t", Brief: startSessionTask + "t", Initiation: startSessionInstructed}, startSessionInstructed, roleChoice{})
 	if err == nil {
 		t.Fatalf("child started during shutdown: %s", out)
 	}
@@ -333,7 +333,7 @@ func TestStartSessionCloseRaceLeavesNoRunningDelegation(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		_, _ = backend.createAndStartChild(context.Background(), rt, "run-x", protocol.PromptRequest{}, options,
-			startSessionArgs{Title: "t", Brief: startSessionTask + "t", Initiation: startSessionInstructed}, startSessionInstructed)
+			startSessionArgs{Title: "t", Brief: startSessionTask + "t", Initiation: startSessionInstructed}, startSessionInstructed, roleChoice{})
 	}()
 	go func() {
 		defer wg.Done()

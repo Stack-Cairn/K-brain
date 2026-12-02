@@ -173,6 +173,10 @@ func normalizeRunOptionsWith(sessionID string, readable, family bool, in *protoc
 		// The run gets ReadConversation: policies may name it and a client tool may not.
 		available = append(append([]tools.Tool(nil), available...), readConversationToolDef())
 	}
+	if !out.AgentRoles {
+		// A client that cannot show roles names none; the list is ignored.
+		out.ReferencedRoles = nil
+	}
 	roles, err := normalizeReferencedRoles(out.ReferencedRoles)
 	if err != nil {
 		return protocol.RunOptions{}, err

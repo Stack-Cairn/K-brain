@@ -168,7 +168,7 @@ func (s *RoleStore) withLock(fn func() error) (err error) {
 func (s *RoleStore) Close() error { return s.lock.Close() }
 
 // unknownRole is an entry of roles.json this version does not accept (a
-// value added later, or one that fails validation). It is not shown or used,
+// value or field added later, or one that fails validation). It is not shown or used,
 // but writes keep its original JSON until it is deleted by ID or replaced.
 type unknownRole struct {
 	id  string
@@ -206,7 +206,10 @@ func (s *RoleStore) readLocked() (RoleState, []unknownRole, error) {
 	seen := map[string]bool{}
 	for _, raw := range file.Roles {
 		var role Role
-		if json.Unmarshal(raw, &role) == nil && validateRole(role) == nil && !seen[role.ID] {
+		// A field this version does not know makes the whole entry unknown:
+		// using the role without it could be wider than meant, and a write
+		// would drop it.
+		if strictJSON(raw, &role) == nil && validateRole(role) == nil && !seen[role.ID] {
 			seen[role.ID] = true
 			state.Roles = append(state.Roles, role)
 			continue
