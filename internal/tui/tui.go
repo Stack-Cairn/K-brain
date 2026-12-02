@@ -648,6 +648,9 @@ func (m *model) resume(id string) error {
 	if err != nil {
 		return err
 	}
+	if meta.Role != nil {
+		return session.ErrRoleSession
+	}
 
 	effort := meta.Effort
 	if effort == "" {

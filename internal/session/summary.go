@@ -158,6 +158,7 @@ func cloneMeta(meta Meta) Meta {
 		meta.LastRun = &lastRun
 	}
 	meta.PendingChildReports = slices.Clone(meta.PendingChildReports)
+	meta.Role = cloneRole(meta.Role)
 	return meta
 }
 
@@ -193,6 +194,7 @@ func summaryProjectionEqual(left, right summaryEntry) bool {
 		delegationEqual(left.meta.Delegation, right.meta.Delegation) &&
 		left.meta.ChildReportsHeld == right.meta.ChildReportsHeld &&
 		childReportRefsEqual(left.meta.PendingChildReports, right.meta.PendingChildReports) &&
+		roleEqual(left.meta.Role, right.meta.Role) &&
 		left.count == right.count &&
 		externalRunEqual(left.external, right.external)
 }

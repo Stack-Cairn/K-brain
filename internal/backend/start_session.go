@@ -85,7 +85,7 @@ func isDelegatedRun(ctx context.Context) bool {
 // neither a subagent session nor already at the deepest level that may open
 // children. It runs under rt.mu.
 func (s *Server) withStartSessionTool(extra []tools.Tool, rt *runtimeSession, runID string, in protocol.PromptRequest, options protocol.RunOptions) []tools.Tool {
-	if s.store == nil || !options.ChildSessions || options.Mode != "agent" || options.PlanModeEnabled {
+	if s.store == nil || !options.ChildSessions || options.Mode != "agent" || options.PlanModeEnabled || options.ReadOnlyRole {
 		return extra
 	}
 	meta, err := s.store.Meta(rt.id)

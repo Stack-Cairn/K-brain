@@ -267,6 +267,8 @@ func applyRunOptionsWith(a *agent.Agent, options protocol.RunOptions, extra []to
 	if options.Mode == "chat" {
 		available = nil
 	}
+	oldReadOnly := a.ReadOnly()
+	a.SetReadOnly(options.ReadOnlyRole)
 	a.NativeWebSearch = options.Search == "enabled"
 	// Where the model's API cannot search natively, the configured search
 	// service serves the run's web search through the web_search tool, in chat
@@ -275,6 +277,11 @@ func applyRunOptionsWith(a *agent.Agent, options protocol.RunOptions, extra []to
 	if search, ok := a.WebSearchFallbackTool(); ok && (options.Tools == nil || options.Tools.Policies[tools.WebSearchToolName] != "deny") &&
 		!slices.ContainsFunc(available, func(t tools.Tool) bool { return t.Def.Function.Name == tools.WebSearchToolName }) {
 		available = append(available, search)
+	}
+	if options.ReadOnlyRole {
+		// A read-only role offers only the read-only tools, whatever the
+		// options allow; client and extra tools included.
+		available = slices.DeleteFunc(available, func(t tools.Tool) bool { return !agent.ReadOnlyToolAllowed(t.Def.Function.Name) })
 	}
 	a.RunTools = available
 	a.RunToolsSet = true
@@ -287,6 +294,7 @@ func applyRunOptionsWith(a *agent.Agent, options protocol.RunOptions, extra []to
 		a.Effort = oldEffort
 		a.NativeWebSearch = oldSearch
 		a.SetPlanMode(oldPlan)
+		a.SetReadOnly(oldReadOnly)
 	}
 }
 
@@ -319,6 +327,9 @@ func exitPlanModeTool() tools.Tool {
 // (a rule or the read-only allowance) counts after explicit per-tool policies.
 const sandboxAllowReason = "confined by the run sandbox"
 
+// readOnlyRoleReason refuses a tool outside the read-only list.
+const readOnlyRoleReason = "this session's role is read-only; this tool is not available"
+
 // sandboxedCommandTools run their command through the run's sandbox policy. In
 // a sandboxed run the OS fence is the boundary for these, so the normal and
 // auto_edit modes stop asking for each command. Deny and ask rules, per-tool
@@ -332,6 +343,11 @@ var sandboxedCommandTools = map[string]bool{
 }
 
 func runToolGate(options protocol.RunOptions, req tools.GateRequest, rules permissions.Decision, ask func(tools.GateRequest) (tools.GateDecision, string)) (tools.GateDecision, string) {
+	// A read-only role comes before everything that could allow a call:
+	// permission modes, per-tool policies, remembered rules and the sandbox.
+	if options.ReadOnlyRole && !agent.ReadOnlyToolAllowed(req.Tool) {
+		return tools.GateReject, readOnlyRoleReason
+	}
 	if (options.PlanModeEnabled || options.PermissionMode == permissions.Plan) && req.Tool != "Read" && req.Tool != "Image" && req.Tool != "List" && req.Tool != "Glob" && req.Tool != "Grep" && req.Tool != "ExitPlanMode" && req.Tool != "read" && req.Tool != "lsp" && req.Tool != "question" && req.Tool != "AskUserQuestion" && req.Tool != "todowrite" && req.Tool != tools.WebSearchToolName && req.Tool != tools.ReadConversationToolName {
 		return tools.GateReject, "plan mode blocks this tool until ExitPlanMode is approved"
 	}

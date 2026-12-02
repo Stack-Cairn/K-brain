@@ -76,6 +76,10 @@ type Meta struct {
 	// PendingChildReports lists the reports waiting in child_reports.json. It
 	// is filled from that file by the summary cache only, never written here.
 	PendingChildReports []ai.ChildReportRef `json:"-"`
+	// Role is the role snapshot taken when the session was created. It never
+	// changes afterwards (write refuses it); edits and deletion in the role
+	// table do not affect it.
+	Role *RoleSnapshot `json:"role,omitempty"`
 }
 
 // Delegation states. A delegation is interrupted when its run ended without
@@ -194,6 +198,10 @@ type sessionData struct {
 	// baseline 是 readForWrite 读出时的记录版本；write 拿它判断消息有没有被改写。
 	baseline    string
 	hasBaseline bool
+	// stored is set for data read from disk; storedRole is the role it had,
+	// which write keeps (see ErrRoleImmutable).
+	stored     bool
+	storedRole *RoleSnapshot
 }
 
 func newData(meta Meta) *sessionData {
@@ -464,6 +472,12 @@ func (s *Store) all() ([]*sessionData, error) {
 }
 
 func (s *Store) create(d *sessionData) (string, error) {
+	return s.createWith(d, nil)
+}
+
+// createWith is create that calls init once the ID is chosen, before the
+// first write. init may not change the ID or the working directory.
+func (s *Store) createWith(d *sessionData, init func(*Meta)) (string, error) {
 	for {
 		b := make([]byte, 4)
 		if _, err := rand.Read(b); err != nil {
@@ -481,6 +495,11 @@ func (s *Store) create(d *sessionData) (string, error) {
 			continue
 		} else if err != nil {
 			return "", err
+		}
+		if init != nil {
+			id, cwd := d.Meta.ID, d.Meta.CWD
+			init(&d.Meta)
+			d.Meta.ID, d.Meta.CWD = id, cwd
 		}
 		if err := s.write(d); err != nil {
 			_ = os.Remove(dir)
@@ -512,9 +531,16 @@ func projectDir(cwd string) string {
 }
 
 func (s *Store) Create(cwd, model, provider string) (id string, err error) {
+	return s.CreateWith(cwd, model, provider, nil)
+}
+
+// CreateWith is Create that lets init fill the new session's metadata (its
+// role, for one) in the write that creates it. init sees the new ID.
+func (s *Store) CreateWith(cwd, model, provider string, init func(*Meta)) (id string, err error) {
 	err = s.withLock(func() error {
+		d := newData(Meta{CWD: cwd, Model: model, Provider: provider, UpdatedAt: time.Now().UTC()})
 		var e error
-		id, e = s.create(newData(Meta{CWD: cwd, Model: model, Provider: provider, UpdatedAt: time.Now().UTC()}))
+		id, e = s.createWith(d, init)
 		return e
 	})
 	return

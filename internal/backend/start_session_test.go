@@ -280,6 +280,9 @@ func TestStartSessionInstructedStartsChildWithoutAsking(t *testing.T) {
 
 func TestStartSessionSuggestedAsksAndStartsOnApproval(t *testing.T) {
 	model := newStartSessionModel(startArgs("Survey tests", "suggested", "The survey is separable."))
+	// Hold the child until the parent's own run is checked: the child's
+	// report would otherwise start the parent's follow-up run at any time.
+	model.childGate = make(chan struct{})
 	backend, store, base := childSessionFixture(t, model)
 	parent := createTestSession(t, base)
 
@@ -319,6 +322,11 @@ func TestStartSessionSuggestedAsksAndStartsOnApproval(t *testing.T) {
 	}
 	if view := getSession(t, base, parent.ID); view.ActiveRun != nil {
 		t.Fatalf("finished parent still has active run %+v", view.ActiveRun)
+	}
+	// The approved child really runs once released.
+	close(model.childGate)
+	if got := terminalOf(t, waitForRun(t, base, children[0].ID, 0)); got != protocol.EventRunCompleted {
+		t.Fatalf("child ended with %s", got)
 	}
 }
 

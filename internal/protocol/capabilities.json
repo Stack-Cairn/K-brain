@@ -391,6 +391,15 @@
       "firstRelease": "v0.107.52",
       "evidenceCommit": "pending",
       "missing": "Child sessions do not report back: no message carries child_reports, summaries have no pending_child_reports or child_reports_held, run terminal events have no parent_run, and a finished delegated task does not start a run in its parent. LiveAgent hides the report notice rows and the pending-report list and does not follow parent runs."
+    },
+    {
+      "name": "session_roles",
+      "type": "integer",
+      "compare": "eq",
+      "value": 1,
+      "firstRelease": "v0.107.52",
+      "evidenceCommit": "pending",
+      "missing": "/v1/roles answers 404, POST /v1/sessions rejects role_id with 400 (unknown field), and summaries have no role. LiveAgent hides the roles settings section and the composer role picker and drops role_id from create requests."
     }
   ]
 }

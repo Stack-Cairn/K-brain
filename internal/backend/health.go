@@ -157,6 +157,11 @@ type healthCapabilities struct {
 	// pending_child_reports and child_reports_held, and run terminal events
 	// carry parent_run.
 	ChildReports int `json:"child_reports"`
+	// SessionRoles is 1 where /v1/roles keeps the role table, POST
+	// /v1/sessions accepts role_id, summaries and session views carry role,
+	// every run gets the role's prompt, and a read-only role limits every run
+	// of its session to the read-only tools.
+	SessionRoles int `json:"session_roles"`
 }
 
 // healthRunSandboxV1 describes per-run sandboxing (options.sandbox). Clients
@@ -286,6 +291,7 @@ func (s *Server) health() healthResponse {
 			ChildSessions:               1,
 			ModelChildSessions:          1,
 			ChildReports:                1,
+			SessionRoles:                1,
 		},
 		HostBridge: s.hostBridge.status(),
 	}

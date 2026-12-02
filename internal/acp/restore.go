@@ -25,6 +25,9 @@ func (b *Bridge) restoreSession(ctx context.Context, id acp.SessionId, cwd strin
 	if meta.ID != string(id) {
 		return acp.NewInvalidParams(fmt.Sprintf("session id %q is not exact", id))
 	}
+	if meta.Role != nil {
+		return acp.NewInvalidParams(session.ErrRoleSession.Error())
+	}
 	if cwd != "" && meta.CWD != "" && cwd != meta.CWD {
 		return acp.NewInvalidParams(fmt.Sprintf("cwd %q does not match session cwd %q", cwd, meta.CWD))
 	}

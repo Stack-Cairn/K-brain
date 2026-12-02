@@ -146,21 +146,14 @@ func (s *Store) CreateChildWith(parentID, origin, cwd, model, provider string, i
 	if strings.TrimSpace(cwd) == "" {
 		cwd = parent.CWD
 	}
-	id, err := s.Create(cwd, model, provider)
-	if err != nil {
-		return "", err
-	}
-	if err := s.update(id, func(d *sessionData) error {
+	// One write links the child and holds init's fields (a role among them,
+	// which no later write may add).
+	return s.CreateWith(cwd, model, provider, func(meta *Meta) {
 		if init != nil {
-			init(&d.Meta)
+			init(meta)
 		}
-		d.Meta.ParentSessionID, d.Meta.Origin = parentID, origin
-		return nil
-	}); err != nil {
-		_ = s.Delete(id)
-		return "", err
-	}
-	return id, nil
+		meta.ParentSessionID, meta.Origin = parentID, origin
+	})
 }
 
 // SetLastRun stores the options of the latest user run. It skips the write when

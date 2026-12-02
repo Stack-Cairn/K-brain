@@ -72,7 +72,7 @@ VITE_KBRAIN_TOKEN=<backend-token>
 | POST | `/v1/mcp/search` | ToolSearch 语义的动态工具目录检索 |
 | POST | `/v1/mcp/tools/call` | 通过 Go manager 执行 MCP tool call；`ask` 策略先返回 `approval_required`，见下文“MCP 配置与运行选择” |
 | POST | `/v1/text/generate` | 无状态辅助文本生成；canonical `messages` 仅允许文本与 system/developer/user/assistant，后端不转发 tools |
-| GET / POST | `/v1/sessions` | 列出 / 创建会话；列表的 `archived=exclude|include|only` 见下文，`capabilities.session_archive` 表示支持；创建时可带 `parent_session_id` 开子会话，见下文“子会话”，`capabilities.child_sessions` 表示支持；摘要的 `active_run`、`delegation` 见下文“模型开子会话”，`pending_child_reports`、`child_reports_held` 见下文“子会话回报与父会话续跑” |
+| GET / POST | `/v1/sessions` | 列出 / 创建会话；列表的 `archived=exclude|include|only` 见下文，`capabilities.session_archive` 表示支持；创建时可带 `parent_session_id` 开子会话，见下文“子会话”，`capabilities.child_sessions` 表示支持；摘要的 `active_run`、`delegation` 见下文“模型开子会话”，`pending_child_reports`、`child_reports_held` 见下文“子会话回报与父会话续跑”；创建时可带 `role_id`，摘要带 `role`，见下文“职位”（`capabilities.session_roles`） |
 | POST | `/v1/sessions/exists` | 传 `{"ids":[...]}`（最多 5000 个），返回 `{"existing":[...]}`；只看文件是否存在、不读会话内容，`capabilities.session_exists` 表示支持 |
 | POST | `/v1/sessions/snapshots` | 建立 60 秒不可变会话摘要快照，返回 epoch、revision、token、总数和 workdirs；可带 `archived` |
 | GET / DELETE | `/v1/sessions/snapshots/{token}` | 按 `offset` / `limit`（最多 500）读取或释放快照；过期或不可续传返回 410 |
@@ -903,6 +903,40 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - 会话摘要（列表、快照、变化流的 `session`）和 `GET /v1/sessions/{id}` 新增 `pending_child_reports: [{session_id, title, state}]`（还没被模型看到的回报，不带正文）和 `child_reports_held`（为真时出现）。回报入队、被取走（另一个进程的写入在本后端下一次扫描会话目录时发现）以及 `child_reports_held` 变化时，变化流记一次该会话的 `upsert`；父会话的运行时在本后端已加载时，另发一个 `history.updated`（`reason: "child_reports"`）。
 - 子会话一轮的终止事件（`run.completed`、`run.failed`、`run.cancelled`）新增 `parent_run: {session_id, client_request_id}`：这一轮的结束在父会话里启动了续跑（或找到了同一批回报已被接受的续跑）时出现。续跑在终止事件发布之前已经被接受，所以客户端可以立即按这个 `client_request_id` 跟随。父会话正忙、回报被并入正在跑的一轮、没有“交办”回报或续跑没能启动时没有这个字段。
 - `delegation.state` 新增 `reported`，见上一节。
+
+### 职位（`capabilities.session_roles: 1`）
+
+职位是一份角色预设（名字、职责、提示词、头像、模型、权限）。职位表只存在 K-brain 的数据目录里（`roles.json`，和 `agents.json` 同目录）；会话在创建时抄一份职位快照，之后职位表里的修改和删除不影响已有会话。
+
+接口（都需要后端令牌）：
+
+| 方法 | 路径 | 请求体 | 成功 | 失败 |
+|---|---|---|---|---|
+| GET | `/v1/roles` | 无 | 200 `{version, revision, roles}` | |
+| PUT | `/v1/roles` | `{roles, baseRevision?}`，整体替换 | 200，同上 | 400 形状或校验不对；409 修订号不一致 |
+| POST | `/v1/roles` | `{role, baseRevision?}`；`role.id` 为空时生成 `role-<16 位十六进制>` | 201，同上 | 400；409 修订号不一致或 ID 已存在 |
+| PATCH | `/v1/roles/{id}` | 要改的字段：`name`、`description`、`prompt`、`enabled`、`avatar`、`model`、`access`，加 `baseRevision?`；`avatar`、`model` 为 `null` 时清空；不能改 `id` | 200，同上 | 400 ID 形状不对或校验不对；404 不存在；409 修订号不一致 |
+| DELETE | `/v1/roles/{id}?baseRevision=N` | 无 | 200，同上 | 400；404；409 |
+
+- 职位：`{id, name, description, prompt, enabled, avatar?: {glyph, color}, model?: {provider, model, reasoning?}, access?}`。校验：`id` 为 1～64 个 `[A-Za-z0-9_-]`，唯一；`name` 去掉首尾空白后 1～40 个字符，不含控制字符和格式字符（双向控制、零宽字符）；`description` 至多 200 个字符、`prompt` 至多 20000 个字符，除换行和制表符外不含控制字符；`access` 只能是空、`default`、`readonly`；`avatar.color` 是 `gray`、`red`、`orange`、`yellow`、`green`、`teal`、`blue`、`purple` 之一，`avatar.glyph` 1～8 个字符（至多 32 字节），只允许零宽连接符这一个格式字符；`model.model` 必填，`model.reasoning` 为空或 `off|minimal|low|medium|high|xhigh|max`。至多 128 个职位，可以同时启用多个。请求体上限 16 MiB，未知字段返回 400。
+- `revision` 每次写入加一。`baseRevision` 给出时必须等于当前修订号。错误响应不带文件路径等原始文件系统错误（500 只回“读写失败”，详情写日志）。
+- 共用一个数据目录的多个后端进程：每次读写都在 `roles.json.lock` 的跨进程文件锁里读取磁盘上的最新文件，写入先写临时文件再改名；并发的同 ID 创建只有一个成功，其余 409；并发删除只有一个成功，其余 404。
+- `roles.json` 读不出（损坏、超过 32 MiB、内容不合校验）时：`GET` 返回空表、修订号 0（记日志）；按 ID 取职位（创建会话时）返回 500；下一次写入先把它改名为 `roles.json.corrupt-<UTC 时间>`，写入一张修订号取当前毫秒时间的空表，再执行这次写入（`baseRevision` 按 0 比较）。坏文件里的职位不恢复。已有会话的职位快照不受影响。
+
+会话：
+
+- `POST /v1/sessions` 新增 `role_id`。职位不存在或没启用返回 400，信息里写明职位 ID；ID 形状不对返回 400；后端没有职位表时返回 400；职位表读不出返回 500。职位配了模型时，会话的模型用职位的 `provider`/`model`，请求里的 `model` 被覆盖，返回的会话视图里是实际用的模型（`reasoning` 不由后端应用，客户端从职位表读取）。顶层会话和带 `parent_session_id` 的子会话都支持；子会话不继承父会话的职位。
+- 职位快照（`id`、`name`、`avatar`、`prompt`、`access`）和会话在同一次写入里创建。之后任何写入都不能设置、更换或去掉它：`PATCH /v1/sessions/{id}` 不接受 `role`/`role_id`（400），存储层拒绝任何改变快照的写入。复制（TUI 的 fork）和历史导入创建的会话没有职位；导入不能覆盖已有的带职位会话。
+- 会话摘要（列表、快照、变化流的 `session`）和会话视图新增 `role: {id, name, avatar?, access?}`，不带提示词；`access` 为 `"readonly"` 时会话是只读的，否则省略。名字和字符去掉控制字符与格式字符。会话创建时变化流记一次 `upsert`，之后职位不再变化。
+- 每一轮运行（用户运行、唤醒、目标轮次、定时任务、队列、交办运行、子会话回报续跑、恢复）开始时，职位提示词作为本轮的系统提示附加，紧跟父子会话说明之后，不进历史：`## Session role` 加 `You are working in the role "<名字>".` 加提示词。名字压成一行、去掉控制字符和格式字符、至多 40 个字符；提示词去掉换行和制表符以外的控制字符和所有格式字符、至多 20000 个字符。只读职位另加一句只读说明。父子会话说明里不出现职位名。
+- kn 的终端界面、`kn run -resume/-continue` 和 ACP 拒绝继续带职位的会话（它们不应用职位）。
+
+只读职位（`access: "readonly"`）：
+
+- 只读工具名单：`read`、`grep`、`glob`、`list`、`web_fetch`、`web_search`、`lsp`、`question`、`Read`、`Image`、`List`、`Glob`、`Grep`、`AskUserQuestion`、`ReadConversation`。比计划模式更严：没有 `todowrite`、`ExitPlanMode`。MCP 工具、插件工具、宿主工具、客户端工具、`subagent`、`StartSession` 都不在内。
+- 生效在所有启动运行的路径上（都经过同一个受理入口）：受理时从会话元数据读职位，读不出时拒绝这一轮（500）。只读时，名单外的工具不提供给模型（含后台进程工具、客户端工具），工具闸门对名单外的工具一律拒绝（`this session's role is read-only; this tool is not available`）。这条检查排在权限模式（`full_access`、`always`、`auto_edit`）、`approval_policy: "auto"`、单个工具的 `allow`、记住的允许规则和只读自动允许、沙箱放行、电脑操作的后端允许之前；名单内的工具照常受权限模式、`deny` 策略、`deny`/`ask` 规则约束，取更严的一边。`child_sessions` 在只读会话里不提供 `StartSession`。
+- 快照里的 `access` 是本版本不认识的值，或快照损坏（读出时形状不对）时，按只读处理；损坏的快照写回时保持只读。
+- 权限模式照常取运行选项里的；只读不改变它。
 
 ### 记住的权限规则（`capabilities.permission_rules: 1`、`readonly_auto_allow: 1`）
 

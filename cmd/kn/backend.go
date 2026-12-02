@@ -221,6 +221,7 @@ func backendCLI(args []string) error {
 		Settings:                settings,
 		MCP:                     liveMCP,
 		Prompts:                 promptStore,
+		Roles:                   data.Roles,
 		DefaultCWD:              cwd(),
 		FilesystemRoots:         filesystemRoots,
 		Build:                   protocol.NewBuild(version, revision),

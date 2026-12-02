@@ -56,6 +56,7 @@ type Options struct {
 	FilesystemRoots      []string
 	Settings             *SettingsStore
 	Prompts              *resources.PromptStore
+	Roles                *resources.RoleStore // /v1/roles and role_id; nil answers 501
 	MemoryRoot           string
 	MemoryStore          *memory.Store
 	MemoryRuntimeFactory MemoryRuntimeFactory
@@ -95,6 +96,7 @@ type Server struct {
 	settings             *SettingsStore
 	usage                *ProviderUsageService
 	prompts              *resources.PromptStore
+	roles                *resources.RoleStore
 	eventDir             string
 	mcpApprovals         mcpApprovals
 	permissionDir        string
@@ -317,7 +319,7 @@ func New(opts Options) (*Server, error) {
 		image:           opts.Image,
 		filesystemRoots: append([]string(nil), opts.FilesystemRoots...),
 		store:           opts.Store, factory: opts.Factory, token: opts.Token, models: append([]protocol.ModelRef(nil), opts.Models...),
-		settings: opts.Settings, usage: NewProviderUsageService(opts.Settings), prompts: opts.Prompts,
+		settings: opts.Settings, usage: NewProviderUsageService(opts.Settings), prompts: opts.Prompts, roles: opts.Roles,
 		eventDir: opts.EventDir, permissionDir: opts.PermissionRulesDir, sandboxMasked: append([]string(nil), opts.SandboxMasked...), sandboxEnvKeep: append([]string(nil), opts.SandboxEnvKeep...), defaultCWD: opts.DefaultCWD, memoryStore: memoryStore, questionWait: opts.QuestionTimeout, memoryRuntimeFactory: opts.MemoryRuntimeFactory, cron: cron, hookStore: hookStore, hookRunner: NewBackendHookRunner(hookStore), mcp: opts.MCP, sessions: make(map[string]*runtimeSession), snapshots: make(map[string]sessionHTTPSnapshot),
 		build: opts.Build, ssh: sshmgr.New(sshHosts, sshmgr.Options{}), plugins: opts.Plugins,
 	}
@@ -566,6 +568,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/prompts") {
 		s.handlePrompts(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/roles" || strings.HasPrefix(r.URL.Path, "/v1/roles/") {
+		s.handleRoles(w, r)
 		return
 	}
 	if r.URL.Path == "/v1/trust" {
@@ -843,11 +849,20 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
+	role, roleModel, status, err := s.resolveCreateRole(strings.TrimSpace(in.RoleID))
+	if err != nil {
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	if roleModel != nil {
+		// The role's model wins; the returned view names the model used.
+		in.Model = *roleModel
+	}
 	if strings.TrimSpace(in.Model.Model) == "" {
 		writeJSONError(w, http.StatusBadRequest, "model.model is required")
 		return
 	}
-	id, cwd, ok := s.createSessionInStore(w, in, cwd)
+	id, cwd, ok := s.createSessionInStore(w, in, cwd, role)
 	if !ok {
 		return
 	}
@@ -989,6 +1004,7 @@ func summary(meta session.Meta, count int) protocol.SessionSummary {
 		out.Delegation = delegationView(meta.Delegation)
 		out.PendingChildReports = protocol.FromAIChildReports(meta.PendingChildReports)
 		out.ChildReportsHeld = meta.ChildReportsHeld
+		out.Role = roleView(meta.Role)
 	}
 	return out
 }
@@ -1950,6 +1966,12 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	// Parent and child sessions are named for this run only, not saved to history.
 	if note := s.familyNote(rt); note != "" {
 		ctx = agent.WithPromptAddition(ctx, note)
+	}
+	// The role's prompt joins every run the same way, after the family note.
+	// A role that cannot be read here was readable at acceptance (which
+	// refuses otherwise); the tools stay limited by options.ReadOnlyRole.
+	if role, err := s.sessionRole(rt.id); err == nil {
+		ctx = agent.WithPromptAddition(ctx, roleNote(role))
 	}
 	if in.ResumeMessageID != "" {
 		// Resuming a prompt whose run was stopped before any reply replaces

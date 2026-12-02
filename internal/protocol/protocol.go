@@ -113,6 +113,24 @@ type SessionSummary struct {
 	// not start a run by themselves (capability child_reports).
 	PendingChildReports []MessageChildReport `json:"pending_child_reports,omitempty"`
 	ChildReportsHeld    bool                 `json:"child_reports_held,omitempty"`
+	// Role is the role the session was created with (capability
+	// session_roles), without its prompt. It never changes.
+	Role *SessionRole `json:"role,omitempty"`
+}
+
+// SessionRole is the part of a session's role snapshot clients show. Access
+// is "readonly" when the session only has read-only tools, else empty.
+type SessionRole struct {
+	ID     string      `json:"id"`
+	Name   string      `json:"name"`
+	Avatar *RoleAvatar `json:"avatar,omitempty"`
+	Access string      `json:"access,omitempty"`
+}
+
+// RoleAvatar is a role's avatar: a glyph and a preset color name.
+type RoleAvatar struct {
+	Glyph string `json:"glyph"`
+	Color string `json:"color"`
 }
 
 // MessageChildReport names one child session report: the child, its title
@@ -797,6 +815,9 @@ type CreateSessionRequest struct {
 	// only be empty or "user" (capability child_sessions).
 	ParentSessionID string `json:"parent_session_id,omitempty"`
 	Origin          string `json:"origin,omitempty"`
+	// RoleID gives the session that role from /v1/roles (capability
+	// session_roles); a role with a model sets the session's model.
+	RoleID string `json:"role_id,omitempty"`
 }
 
 type RunOptions struct {
@@ -843,6 +864,9 @@ type RunOptions struct {
 	// ChildSessionLimit is the number of running child sessions at which the
 	// model must ask the user before opening another; 0 means 5.
 	ChildSessionLimit int `json:"child_session_limit,omitempty"`
+	// ReadOnlyRole is set by the backend for a run in a session whose role is
+	// read-only. It is never read from or written to JSON.
+	ReadOnlyRole bool `json:"-"`
 }
 
 // ReferencedConversation is one conversation a run may read. ID is the client's

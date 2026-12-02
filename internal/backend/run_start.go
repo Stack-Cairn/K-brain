@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 
@@ -153,6 +154,15 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 		// Kept as is: wake runs look for unavailableToolError.
 		return protocol.RunAccepted{}, http.StatusBadRequest, err
 	}
+	// Every run starts here (user, wake, goal, cron, queue, delegated, child
+	// report, resume), so a read-only role applies to all of them. Its access is
+	// read from the session now; a session whose role cannot be read does not run.
+	role, err := s.sessionRole(rt.id)
+	if err != nil {
+		log.Printf("backend: read the role of %s: %v", rt.id, err)
+		return fail(http.StatusInternalServerError, "the session's role could not be read")
+	}
+	options.ReadOnlyRole = role.ReadOnly()
 	in.Options = &options
 	runPolicy, err := s.runSandboxPolicy(rt.agent.SandboxPolicy, rt.agent.WorkingDir, options)
 	if err != nil {

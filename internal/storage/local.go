@@ -29,6 +29,7 @@ type Local struct {
 	Sessions   *session.Store
 	Memory     *memory.Store
 	Prompts    *resources.PromptStore
+	Roles      *resources.RoleStore
 }
 
 func OpenLocal(opts Options) (_ *Local, err error) {
@@ -92,7 +93,12 @@ func OpenLocal(opts Options) (_ *Local, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("prompt storage: %w", err)
 	}
-	return &Local{Root: root, ConfigPath: path, Config: cfg, Sessions: sessions, Memory: mem, Prompts: prompts}, nil
+	// Roles live beside the prompt templates (roles.json).
+	roles, err := resources.OpenRoles(root)
+	if err != nil {
+		return nil, fmt.Errorf("role storage: %w", err)
+	}
+	return &Local{Root: root, ConfigPath: path, Config: cfg, Sessions: sessions, Memory: mem, Prompts: prompts, Roles: roles}, nil
 }
 
 // Honor markers from the previous desktop migrator to avoid resurrecting deleted data.
@@ -114,7 +120,13 @@ func migrateDesktopData(source, root, marker string) error {
 }
 
 func (s *Local) SaveConfig(cfg *config.Config) error { return cfg.SaveFile(s.ConfigPath) }
-func (s *Local) Close() error                        { return s.Sessions.Close() }
+func (s *Local) Close() error {
+	err := s.Sessions.Close()
+	if s.Roles != nil {
+		err = errors.Join(err, s.Roles.Close())
+	}
+	return err
+}
 
 func initializeConfig(path string) error {
 	info, err := os.Lstat(path)

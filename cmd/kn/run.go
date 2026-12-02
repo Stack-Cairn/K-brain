@@ -255,6 +255,9 @@ func runCLI(args []string) (runErr error) {
 			if err != nil {
 				return fmt.Errorf("-resume: %w", err)
 			}
+			if meta.Role != nil {
+				return fmt.Errorf("-resume: %w", session.ErrRoleSession)
+			}
 			sessionID = meta.ID
 		} else if continueFlag {
 			meta, err := store.LatestInDir(ag.WorkingDir)
@@ -263,6 +266,9 @@ func runCLI(args []string) (runErr error) {
 			}
 			if err != nil {
 				return fmt.Errorf("-continue: %w", err)
+			}
+			if meta.Role != nil {
+				return fmt.Errorf("-continue: %w", session.ErrRoleSession)
 			}
 			sessionID = meta.ID
 		} else {

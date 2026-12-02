@@ -182,6 +182,7 @@ func (s *Store) readPath(id, path string) (*sessionData, error) {
 	if d == nil {
 		return nil, fmt.Errorf("session %s: missing metadata", id)
 	}
+	d.stored, d.storedRole = true, cloneRole(d.Meta.Role)
 	return d, nil
 }
 
@@ -195,6 +196,10 @@ func (s *Store) write(d *sessionData) error {
 	}
 	if path == "" {
 		return fmt.Errorf("invalid session id %q", d.Meta.ID)
+	}
+	// A role is written only by the write that creates the session.
+	if d.stored && !roleEqual(d.storedRole, d.Meta.Role) {
+		return ErrRoleImmutable
 	}
 	dir := filepath.Dir(path)
 	info, err := os.Lstat(dir)

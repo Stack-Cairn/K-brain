@@ -102,6 +102,7 @@ func (a *Agent) reportRetries(ev Events) func() {
 
 type Agent struct {
 	planMode        *atomic.Bool
+	readOnly        *atomic.Bool // see SetReadOnly; subagents share it
 	Client          ai.Client
 	Model           string
 	ModelName       string
@@ -488,6 +489,7 @@ func copyUsageMap(m map[string]ai.Usage) map[string]ai.Usage {
 func New(client ai.Client, model string, maxTokens int, systemPrompt string, opts ...Option) *Agent {
 	a := &Agent{
 		planMode:  &atomic.Bool{},
+		readOnly:  &atomic.Bool{},
 		Client:    client,
 		Model:     model,
 		MaxTokens: maxTokens,
@@ -660,13 +662,13 @@ func (a *Agent) AllTools() []tools.Tool {
 	if a.RunToolsSet {
 		// A run's tool set already holds the fallback search tool when the run
 		// enabled search and its policies allow the tool (applyRunOptions).
-		return a.withoutMemoryTools(a.withProcessToolLocked(append([]tools.Tool(nil), a.RunTools...)))
+		return a.readOnlyTools(a.withoutMemoryTools(a.withProcessToolLocked(append([]tools.Tool(nil), a.RunTools...))))
 	}
 	all := append(append(a.ownToolsLocked(), a.mcpTools...), a.pluginTools...)
 	if search, ok := a.WebSearchFallbackTool(); ok && !slices.ContainsFunc(all, func(t tools.Tool) bool { return t.Def.Function.Name == search.Def.Function.Name }) {
 		all = append(all, search)
 	}
-	return a.withoutMemoryTools(a.modeTools(a.withProcessToolLocked(all)))
+	return a.readOnlyTools(a.withoutMemoryTools(a.modeTools(a.withProcessToolLocked(all))))
 }
 
 // WebSearchFallbackTool returns the web_search tool when this turn asks for web

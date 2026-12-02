@@ -19,12 +19,15 @@ const maxFamilyNoteChildren = 20
 // createSessionInStore creates the session for POST /v1/sessions; with a parent
 // it opens a child session. It returns the session's working directory and
 // writes the error response itself. defaultCWD is used for a top-level session.
-func (s *Server) createSessionInStore(w http.ResponseWriter, in protocol.CreateSessionRequest, defaultCWD string) (string, string, bool) {
+func (s *Server) createSessionInStore(w http.ResponseWriter, in protocol.CreateSessionRequest, defaultCWD string, role *session.RoleSnapshot) (string, string, bool) {
+	// The role is part of the write that creates the session.
+	withRole := func(meta *session.Meta) { meta.Role = role }
 	parentID := strings.TrimSpace(in.ParentSessionID)
 	if parentID == "" {
-		id, err := s.store.Create(defaultCWD, in.Model.Model, in.Model.Provider)
+		id, err := s.store.CreateWith(defaultCWD, in.Model.Model, in.Model.Provider, withRole)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			log.Printf("backend: create session: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "could not create the session")
 			return "", "", false
 		}
 		return id, defaultCWD, true
@@ -35,7 +38,7 @@ func (s *Server) createSessionInStore(w http.ResponseWriter, in protocol.CreateS
 		return "", "", false
 	}
 	// An explicit cwd wins; otherwise the child inherits the parent's.
-	id, err := s.store.CreateChild(parentID, session.OriginUser, strings.TrimSpace(in.CWD), in.Model.Model, in.Model.Provider)
+	id, err := s.store.CreateChildWith(parentID, session.OriginUser, strings.TrimSpace(in.CWD), in.Model.Model, in.Model.Provider, withRole)
 	switch {
 	case err == nil:
 		cwd := defaultCWD
