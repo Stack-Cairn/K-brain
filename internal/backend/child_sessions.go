@@ -50,7 +50,9 @@ func (s *Server) createSessionInStore(w http.ResponseWriter, in protocol.CreateS
 	case errors.Is(err, session.ErrChildDepth):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	default:
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		// The raw error can carry a local path.
+		log.Printf("backend: create child session of %s: %v", parentID, err)
+		writeJSONError(w, http.StatusInternalServerError, "could not create the child session")
 	}
 	return "", "", false
 }

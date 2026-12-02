@@ -20,6 +20,9 @@ const (
 // MaxChildDepth bounds a family to parent, child and grandchild.
 const MaxChildDepth = 3
 
+// maxParentIDLen is longer than any session ID and shorter than a file name limit.
+const maxParentIDLen = 128
+
 var (
 	ErrParentNotFound = errors.New("parent session not found")
 	ErrParentHidden   = errors.New("parent session is a subagent session")
@@ -100,6 +103,11 @@ func (s *Store) CreateChild(parentID, origin, cwd, model, provider string) (stri
 	}
 	if origin != OriginUser {
 		return "", ErrInvalidOrigin
+	}
+	// No transcript can carry a longer name; the file system rejects it with an
+	// error that is not ErrNotFound.
+	if len(parentID) > maxParentIDLen {
+		return "", ErrParentNotFound
 	}
 	var parent Meta
 	err := s.withLock(func() error {

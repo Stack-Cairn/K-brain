@@ -418,8 +418,8 @@ func TestFamilyNoteNamesParentAndChildren(t *testing.T) {
 
 func TestHealthAdvertisesChildSessions(t *testing.T) {
 	caps := healthJSON(t, &Server{token: healthTestToken, image: &ImageModule{}})["capabilities"].(map[string]any)
-	if caps["child_sessions"] != float64(1) {
-		t.Fatalf("child_sessions = %v", caps["child_sessions"])
+	if got := jsonInt(t, caps["child_sessions"], "child_sessions"); got != 1 {
+		t.Fatalf("child_sessions = %d", got)
 	}
 }
 

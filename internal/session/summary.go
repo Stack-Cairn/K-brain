@@ -346,12 +346,17 @@ func (s *Store) syncSummariesLocked(ctx context.Context) error {
 		}
 	}
 	sort.Strings(ids)
+	gone := map[string]bool{}
 	for _, id := range ids {
 		before, hadBefore := old[id]
 		after, hasAfter := next[id]
 		s.recordSummaryChangeLocked(id, before, hadBefore, after, hasAfter)
+		if hadBefore && !hasAfter {
+			gone[id] = true
+		}
 	}
 	s.summaries.entries = next
+	s.republishDescendantsLocked(gone)
 	s.summaries.scanErr = nil
 	s.summaries.dirty = false
 	now := time.Now()
@@ -529,6 +534,36 @@ func (s *Store) removeSummaryLocked(id string) {
 	}
 	s.recordSummaryChangeLocked(id, before, true, summaryEntry{}, false)
 	delete(s.summaries.entries, id)
+	s.republishDescendantsLocked(map[string]bool{id: true})
+}
+
+// republishDescendantsLocked records an upsert for every session below a
+// deleted one: its depth changed although its own summary did not.
+func (s *Store) republishDescendantsLocked(gone map[string]bool) {
+	state := s.summaries
+	if state == nil || len(gone) == 0 {
+		return
+	}
+	var ids []string
+	for id, entry := range state.entries {
+		seen := map[string]bool{id: true}
+		for parent := entry.meta.ParentSessionID; parent != "" && !seen[parent]; {
+			if gone[parent] {
+				ids = append(ids, id)
+				break
+			}
+			seen[parent] = true
+			up, ok := state.entries[parent]
+			if !ok {
+				break
+			}
+			parent = up.meta.ParentSessionID
+		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		s.recordSummaryChangeLocked(id, summaryEntry{}, false, state.entries[id], true)
+	}
 }
 
 func summaryCursor(state *summaryState) SummaryCursor {
