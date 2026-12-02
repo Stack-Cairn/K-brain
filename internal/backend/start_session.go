@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Stack-Cairn/K-brain/internal/ai"
+	"github.com/Stack-Cairn/K-brain/internal/approval"
 	"github.com/Stack-Cairn/K-brain/internal/permissions"
 	"github.com/Stack-Cairn/K-brain/internal/protocol"
 	"github.com/Stack-Cairn/K-brain/internal/session"
@@ -109,6 +110,29 @@ func (s *Server) withStartSessionTool(extra []tools.Tool, rt *runtimeSession, ru
 	return append(extra, tool)
 }
 
+// withoutStartSessionReview exempts StartSession from the AI review in both
+// phases: the tool decides its own permission (it asks the user itself) and
+// its result is the backend's, not untrusted output. Only runs with
+// child_sessions use it; their options cannot name a client tool StartSession.
+func withoutStartSessionReview(hooks tools.ReviewHooks) tools.ReviewHooks {
+	before, after := hooks.Before, hooks.After
+	return tools.ReviewHooks{
+		Before: func(ctx context.Context, name string, args json.RawMessage) (context.Context, error) {
+			if name == StartSessionToolName {
+				// No review approval is passed on to the call.
+				return context.WithValue(ctx, approval.ReviewedActionKey{}, ""), ctx.Err()
+			}
+			return before(ctx, name, args)
+		},
+		After: func(ctx context.Context, name string, args json.RawMessage, result tools.Result) tools.Result {
+			if name == StartSessionToolName {
+				return result
+			}
+			return after(ctx, name, args, result)
+		},
+	}
+}
+
 type startSessionArgs struct {
 	Title      string
 	Brief      string
@@ -154,9 +178,21 @@ func parseStartSessionArgs(raw json.RawMessage) (startSessionArgs, error) {
 	return out, nil
 }
 
-// oneLine folds control characters (newlines included) into single spaces.
+// oneLine folds control characters (newlines included) into single spaces and
+// drops bidi controls, which could reorder the text in a permission card.
 func oneLine(text string) string {
+	text = strings.Map(func(r rune) rune {
+		if isBidiControl(r) {
+			return -1
+		}
+		return r
+	}, text)
 	return strings.TrimSpace(strings.Join(strings.FieldsFunc(text, unicode.IsControl), " "))
+}
+
+// isBidiControl reports the bidi embedding, override and isolate controls.
+func isBidiControl(r rune) bool {
+	return (r >= '‪' && r <= '‮') || (r >= '⁦' && r <= '⁩')
 }
 
 // startChildSession carries out one StartSession call of the run runID in rt.
@@ -164,6 +200,15 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 	meta, err := s.store.Meta(rt.id)
 	if err != nil {
 		return "", errors.New("this conversation is no longer available")
+	}
+	// A run that may not act on anything needing approval opens no child, and
+	// a remembered deny rule refuses the tool in every mode. Allow and ask
+	// rules do not apply: they must not answer a suggestion for the user.
+	if options.ApprovalPolicy == "deny" {
+		return "", errors.New("approval policy denies opening a child session; do the task here or skip it")
+	}
+	if rule := s.startSessionRule(ctx, rt, options); rule.Effect == permissions.Deny {
+		return "", errors.New("denied by permission rule " + rule.Rule)
 	}
 	limit := options.ChildSessionLimit
 	if limit <= 0 {
@@ -195,11 +240,23 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 	return s.createAndStartChild(ctx, rt, runID, in, options, args, initiation)
 }
 
+// startSessionRule is the remembered-rule decision for StartSession in rt.
+func (s *Server) startSessionRule(ctx context.Context, rt *runtimeSession, options protocol.RunOptions) permissions.Decision {
+	rt.mu.Lock()
+	workingDir := ""
+	if rt.agent != nil {
+		workingDir = rt.agent.WorkingDir
+	}
+	rt.mu.Unlock()
+	return s.evaluateRules(rt.id, projectRootFor(options, workingDir), tools.GateRequest{Context: ctx, Tool: StartSessionToolName})
+}
+
 const errPublishPermissionPrefix = "publish permission request: "
 
 // askStartSession asks the user about a suggested child session. It does not
 // go through the run's permission gate: permission modes, tool policies and
-// remembered rules would answer for the user, and this always needs a person.
+// remembered allow rules would answer for the user, and this always needs a
+// person. The caller has already applied deny rules.
 func (s *Server) askStartSession(ctx context.Context, rt *runtimeSession, runID string, options protocol.RunOptions, args startSessionArgs) (bool, string, error) {
 	if options.Mode == "chat" || options.ApprovalPolicy == "deny" {
 		return false, "", errors.New("this run may not ask the user to open a child session; do the task here or skip it")
@@ -258,7 +315,8 @@ func (s *Server) createAndStartChild(ctx context.Context, rt *runtimeSession, ru
 	model := protocol.ModelRef{Provider: rt.agent.Provider, Model: rt.agent.ModelName}
 	rt.mu.Unlock()
 	childOptions := childRunOptions(options)
-	encoded, err := json.Marshal(persistableRunOptions(childOptions))
+	// childOptions is already persistable, ReadConversation policy included.
+	encoded, err := json.Marshal(childOptions)
 	if err != nil {
 		return "", err
 	}
@@ -352,7 +410,9 @@ func (w *discardResponse) WriteHeader(status int) {
 }
 
 // childRunOptions derives the delegated run's options from the parent run's
-// normalized options. Permissions are capped: the child asks before acting.
+// normalized options. Permissions are capped: the child asks before acting,
+// and a parent that denies approvals gives a child that denies them too.
+// The parent's ReadConversation policy stays: a child always has the tool.
 func childRunOptions(parent protocol.RunOptions) protocol.RunOptions {
 	out := parent
 	switch parent.PermissionMode {
@@ -360,6 +420,9 @@ func childRunOptions(parent protocol.RunOptions) protocol.RunOptions {
 		out.PermissionMode = permissions.Normal
 	}
 	out.ApprovalPolicy = "ask"
+	if parent.ApprovalPolicy == "deny" {
+		out.ApprovalPolicy = "deny"
+	}
 	out.PlanModeEnabled = false
 	out.WorkspaceRoots = slices.Clone(parent.WorkspaceRoots)
 	out.MCPServerIDs = slices.Clone(parent.MCPServerIDs)
@@ -367,15 +430,24 @@ func childRunOptions(parent protocol.RunOptions) protocol.RunOptions {
 		sandbox := *parent.Sandbox
 		out.Sandbox = &sandbox
 	}
-	return persistableRunOptions(out)
+	return withoutMessageOptions(out, true)
 }
 
 // persistableRunOptions drops what belongs to one message only: client tools
 // (and policies naming them) and referenced conversations (and a
 // ReadConversation policy that only they made valid).
 func persistableRunOptions(options protocol.RunOptions) protocol.RunOptions {
+	return withoutMessageOptions(options, false)
+}
+
+// withoutMessageOptions is persistableRunOptions; keepReadConversation keeps
+// a ReadConversation selection for a run that has the tool without references.
+func withoutMessageOptions(options protocol.RunOptions, keepReadConversation bool) protocol.RunOptions {
 	out := options
-	selection := withoutReadConversationPolicy(&options)
+	selection := options.Tools
+	if !keepReadConversation {
+		selection = withoutReadConversationPolicy(&options)
+	}
 	if selection != nil {
 		copied := &protocol.ToolSelection{Policies: map[string]string{}, Enabled: slices.Clone(selection.Enabled), Disabled: slices.Clone(selection.Disabled)}
 		for name, policy := range selection.Policies {

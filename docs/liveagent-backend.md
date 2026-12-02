@@ -845,14 +845,16 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - `child_session_limit` 是“运行中的子会话数”的阈值，省略或 0 按 5，负数返回 400。运行中的子会话数 = 当前会话的直接子会话里，本后端已加载且有一轮在跑的个数（手动开的、模型开的一起数）。
 - `options.tools` 可以为 `StartSession` 设策略（不提供工具时也不报 unavailable）；`options.client_tools` 不能声明同名工具。
 
-`StartSession` 的参数：`title`（必填）、`brief`（必填，完整的任务说明，最多 20000 个字符）、`initiation`（`"instructed"` 用户在消息里要求开子会话；`"suggested"` 模型自己判断）、`reason`（`suggested` 时必填，一句话）。标题和理由里的换行等控制字符折成空格，标题最多 240 个字符，理由最多 1000 个字符。
+`StartSession` 的参数：`title`（必填）、`brief`（必填，完整的任务说明，最多 20000 个字符）、`initiation`（`"instructed"` 用户在消息里要求开子会话；`"suggested"` 模型自己判断）、`reason`（`suggested` 时必填，一句话）。标题和理由里的换行等控制字符折成空格，Unicode 双向控制字符（U+202A–U+202E、U+2066–U+2069）去掉，标题最多 240 个字符，理由最多 1000 个字符。
 
 - 下面任一条成立时，`instructed` 按 `suggested` 处理：本次运行是无人值守、目标续跑轮次或唤醒运行；当前会话的 `origin` 是 `"model"`；运行中的子会话数已达阈值。
-- `suggested` 一律询问用户，不看权限模式、工具策略和记住的规则：发 `permission.requested`，`tool` 为 `StartSession`，`description` 为 `Open a child session: <title>`，带 `detail: {kind: "start_session", title, brief, reason}`，`options` 固定三项：`allow_once`（kind `allow_once`，开启）、`do_here`（kind `reject_once`，在本会话做）、`reject`（kind `reject_once`，不做）。客户端回答“在本会话做”时发 `decision: "reject"` 并带 `reason: "do_here"`；其它 `reject` 都算“不做”。没有 `suggestion`，不能“总是允许”。
+- 运行的 `approval_policy` 为 `"deny"`，或记住的 deny 规则命中 `StartSession` 时，两种 `initiation` 都不开子会话、不询问，工具返回错误。记住的 allow、ask 规则不起作用。
+- `suggested` 一律询问用户，不看权限模式、工具策略和记住的 allow 规则：发 `permission.requested`，`tool` 为 `StartSession`，`description` 为 `Open a child session: <title>`，带 `detail: {kind: "start_session", title, brief, reason}`，`options` 固定三项：`allow_once`（kind `allow_once`，开启）、`do_here`（kind `reject_once`，在本会话做）、`reject`（kind `reject_once`，不做）。客户端回答“在本会话做”时发 `decision: "reject"` 并带 `reason: "do_here"`；其它 `reject` 都算“不做”。没有 `suggestion`，不能“总是允许”。
 - `chat` 模式或 `approval_policy: "deny"` 下不询问，工具返回错误；无人值守运行同样返回错误（没有人能回答）。
+- `permission_mode: "auto_review"` 下，AI 复审不审 `StartSession` 的调用和结果：不另弹通用审批，结果不会被替换。
 - 用户选“在本会话做”，工具返回 `The user wants this handled in the current conversation instead of a child session. Do the task yourself now.`；选“不做”返回 `The user declined this child session. Skip this task unless they ask again.`。两者都不建会话。
 - 开启后：建子会话（`origin: "model"`，工作目录、模型与供应商取父会话当前的），写入标题和交办记录，再启动子会话的第一轮，然后工具返回 JSON 文本 `{"session_id", "title", "status": "started", "client_request_id", "run_id"}`。`client_request_id` 固定为 `child-<session_id>-task`，客户端用它挂到这一轮。启动失败时删除刚建的子会话，工具返回错误。
-- 子会话的这一轮：提示词是 `brief`；运行选项从父会话这一轮规范化后的选项复制，`permission_mode` 为 `auto_edit`、`full_access`、`always`、`auto_review` 时改成 `normal`，`approval_policy` 固定 `ask`，`plan_mode_enabled` 置假，`client_tools`、`referenced_conversations`（及只因它们才合法的工具策略）清空，`child_sessions`、`child_session_limit`、沙箱、工作区根目录、MCP 服务器、工具策略、推理强度、搜索不变；`hook_policy`、`hook_scope_id` 沿用父运行的。这一轮与父运行脱钩：父运行结束或被停止，子会话照常运行；它不是无人值守运行，里面的审批等用户处理。降权只作用于这一轮；用户之后在子会话里发的消息按请求里带的权限模式运行。
+- 子会话的这一轮：提示词是 `brief`；运行选项从父会话这一轮规范化后的选项复制，`permission_mode` 为 `auto_edit`、`full_access`、`always`、`auto_review` 时改成 `normal`，`approval_policy` 为 `ask`（父运行为 `deny` 时不会开出子会话），`plan_mode_enabled` 置假，`client_tools`、`referenced_conversations` 清空，`ReadConversation` 的工具策略保留（子会话总有这个工具），`child_sessions`、`child_session_limit`、沙箱、工作区根目录、MCP 服务器、工具策略、推理强度、搜索不变；`hook_policy`、`hook_scope_id` 沿用父运行的。这一轮与父运行脱钩：父运行结束或被停止，子会话照常运行；它不是无人值守运行，里面的审批等用户处理。降权只作用于这一轮；用户之后在子会话里发的消息按请求里带的权限模式运行。
 - 子会话第一条消息（`user.message.appended` 与历史）带 `origin: "delegated"`，不算用户发言（`authored` 为假）。这条消息在这一轮开始时就写入历史，所以子会话立即出现在会话列表里。
 - 本期子会话做完后不会回报父会话；父会话可以用 `ReadConversation` 读它。
 

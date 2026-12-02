@@ -1773,7 +1773,11 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	ctx = tools.WithSkillReadRoots(ctx, runReadRoots(s.store, rt.id, rt.agent.WorkingDir))
 	ctx = tools.WithGate(ctx, gate)
 	if reviewer != nil {
-		ctx = tools.WithReview(ctx, reviewer.Hooks(gate))
+		hooks := reviewer.Hooks(gate)
+		if options.ChildSessions {
+			hooks = withoutStartSessionReview(hooks)
+		}
+		ctx = tools.WithReview(ctx, hooks)
 	}
 	ctx = tools.WithAsk(ctx, func(questionCtx context.Context, req tools.AskRequest) ([]tools.AskAnswer, bool) {
 		if isUnattendedRun(questionCtx) {
