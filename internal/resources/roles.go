@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -166,59 +167,132 @@ func (s *RoleStore) withLock(fn func() error) (err error) {
 // Close releases the lock file handle.
 func (s *RoleStore) Close() error { return s.lock.Close() }
 
-func (s *RoleStore) readLocked() (RoleState, error) {
+// unknownRole is an entry of roles.json this version does not accept (a
+// value added later, or one that fails validation). It is not shown or used,
+// but writes keep its original JSON until it is deleted by ID or replaced.
+type unknownRole struct {
+	id  string
+	raw json.RawMessage
+}
+
+// readLocked reads the table. Only a file that is not JSON of the right
+// top-level shape is corrupt; an entry that fails validation (or repeats an
+// ID) is returned in unknown and left out of the state.
+func (s *RoleStore) readLocked() (RoleState, []unknownRole, error) {
 	f, err := os.Open(s.path())
 	if errors.Is(err, os.ErrNotExist) {
-		return RoleState{Roles: []Role{}}, nil
+		return RoleState{Roles: []Role{}}, nil, nil
 	}
 	if err != nil {
-		return RoleState{}, err
+		return RoleState{}, nil, err
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, maxRolesFileBytes+1))
 	if err != nil {
-		return RoleState{}, err
+		return RoleState{}, nil, err
 	}
 	if len(data) > maxRolesFileBytes {
-		return RoleState{}, ErrRolesCorrupt
+		return RoleState{}, nil, ErrRolesCorrupt
 	}
-	var state RoleState
-	if err := json.Unmarshal(data, &state); err != nil {
-		return RoleState{}, ErrRolesCorrupt
+	var file struct {
+		Revision uint64            `json:"revision"`
+		Roles    []json.RawMessage `json:"roles"`
 	}
-	if state.Roles == nil {
-		state.Roles = []Role{}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return RoleState{}, nil, ErrRolesCorrupt
 	}
-	if err := validateRoles(state.Roles); err != nil {
-		return RoleState{}, ErrRolesCorrupt
+	state := RoleState{Revision: file.Revision, Roles: []Role{}}
+	var unknown []unknownRole
+	seen := map[string]bool{}
+	for _, raw := range file.Roles {
+		var role Role
+		if json.Unmarshal(raw, &role) == nil && validateRole(role) == nil && !seen[role.ID] {
+			seen[role.ID] = true
+			state.Roles = append(state.Roles, role)
+			continue
+		}
+		var entry struct {
+			ID any `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &entry)
+		id, _ := entry.ID.(string)
+		unknown = append(unknown, unknownRole{id: id, raw: raw})
 	}
-	return state, nil
+	if len(unknown) > 0 {
+		ids := make([]string, len(unknown))
+		for i, item := range unknown {
+			ids[i] = roleLogID(item.id)
+		}
+		log.Printf("resources: %s has %d role(s) this version does not accept (%s); kept but not used", s.path(), len(unknown), strings.Join(ids, ", "))
+	}
+	return state, unknown, nil
+}
+
+// roleLogID keeps a logged ID short and printable.
+func roleLogID(id string) string {
+	if !ValidRoleID(id) {
+		return "?"
+	}
+	return id
 }
 
 // readForWriteLocked is readLocked for a write: a corrupt file is moved aside
 // (roles.json.corrupt-<time>) and an empty table is written whose revision
 // starts from the clock, so a revision taken before the corruption does not
 // match by accident. The returned base revision is 0, what readers saw.
-func (s *RoleStore) readForWriteLocked() (RoleState, uint64, error) {
-	state, err := s.readLocked()
+func (s *RoleStore) readForWriteLocked() (RoleState, []unknownRole, uint64, error) {
+	state, unknown, err := s.readLocked()
 	if !errors.Is(err, ErrRolesCorrupt) {
-		return state, state.Revision, err
+		return state, unknown, state.Revision, err
 	}
 	aside := s.path() + ".corrupt-" + time.Now().UTC().Format("20060102T150405.000000000Z")
 	if err := os.Rename(s.path(), aside); err != nil {
-		return RoleState{}, 0, fmt.Errorf("move aside corrupt roles file: %w", err)
+		return RoleState{}, nil, 0, fmt.Errorf("move aside corrupt roles file: %w", err)
 	}
 	log.Printf("resources: %s is corrupt; moved to %s, the role table starts empty", s.path(), aside)
 	rebuilt := RoleState{Roles: []Role{}, Revision: uint64(time.Now().UnixMilli())}
 	// Written at once, so the new revision holds even if this write fails.
-	if err := s.writeLocked(rebuilt); err != nil {
-		return RoleState{}, 0, err
+	if err := s.writeLocked(rebuilt, nil); err != nil {
+		return RoleState{}, nil, 0, err
 	}
-	return rebuilt, 0, nil
+	return rebuilt, nil, 0, nil
 }
 
-func (s *RoleStore) writeLocked(state RoleState) error {
-	data, err := json.MarshalIndent(state, "", "  ")
+// encodeRoles writes the table in the MarshalIndent layout, with the unknown
+// entries after the known ones, each byte for byte as it was read.
+func encodeRoles(state RoleState, unknown []unknownRole) ([]byte, error) {
+	if state.Roles == nil {
+		state.Roles = []Role{}
+	}
+	if len(unknown) == 0 {
+		return json.MarshalIndent(state, "", "  ")
+	}
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "{\n  \"revision\": %d,\n  \"roles\": [", state.Revision)
+	for i, role := range state.Roles {
+		data, err := json.MarshalIndent(role, "    ", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("\n    ")
+		b.Write(data)
+	}
+	for i, item := range unknown {
+		if i > 0 || len(state.Roles) > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("\n    ")
+		b.Write(item.raw)
+	}
+	b.WriteString("\n  ]\n}")
+	return b.Bytes(), nil
+}
+
+func (s *RoleStore) writeLocked(state RoleState, unknown []unknownRole) error {
+	data, err := encodeRoles(state, unknown)
 	if err != nil {
 		return err
 	}
@@ -246,7 +320,7 @@ func (s *RoleStore) Snapshot() (RoleState, error) {
 	var state RoleState
 	err := s.withLock(func() error {
 		var e error
-		state, e = s.readLocked()
+		state, _, e = s.readLocked()
 		if errors.Is(e, ErrRolesCorrupt) {
 			log.Printf("resources: %s is corrupt; read as empty", s.path())
 			state, e = RoleState{Roles: []Role{}}, nil
@@ -266,7 +340,7 @@ func (s *RoleStore) Get(id string) (Role, bool, error) {
 		found bool
 	)
 	err := s.withLock(func() error {
-		state, err := s.readLocked()
+		state, _, err := s.readLocked()
 		if err != nil {
 			return err
 		}
@@ -281,12 +355,27 @@ func (s *RoleStore) Get(id string) (Role, bool, error) {
 	return role, found, err
 }
 
+// roleTable is a table being changed: the roles in use and the entries this
+// version does not accept, which the write keeps.
+type roleTable struct {
+	RoleState
+	unknown []unknownRole
+}
+
+// dropUnknown removes the unknown entries with id and reports whether there
+// was one.
+func (t *roleTable) dropUnknown(id string) bool {
+	before := len(t.unknown)
+	t.unknown = slices.DeleteFunc(t.unknown, func(item unknownRole) bool { return item.id == id })
+	return len(t.unknown) != before
+}
+
 // update applies change to the current table. base, when set, must equal the
 // current revision (a corrupt file counts as revision 0).
-func (s *RoleStore) update(base *uint64, change func(*RoleState) error) (RoleState, error) {
+func (s *RoleStore) update(base *uint64, change func(*roleTable) error) (RoleState, error) {
 	var out RoleState
 	err := s.withLock(func() error {
-		current, revision, err := s.readForWriteLocked()
+		current, unknown, revision, err := s.readForWriteLocked()
 		if err != nil {
 			return err
 		}
@@ -294,7 +383,7 @@ func (s *RoleStore) update(base *uint64, change func(*RoleState) error) (RoleSta
 			out = current
 			return ErrRoleConflict
 		}
-		next := RoleState{Revision: current.Revision, Roles: cloneRoles(current.Roles)}
+		next := roleTable{RoleState: RoleState{Revision: current.Revision, Roles: cloneRoles(current.Roles)}, unknown: slices.Clone(unknown)}
 		if err := change(&next); err != nil {
 			return err
 		}
@@ -304,33 +393,43 @@ func (s *RoleStore) update(base *uint64, change func(*RoleState) error) (RoleSta
 		if err := validateRoles(next.Roles); err != nil {
 			return err
 		}
+		// The limit counts the kept unknown entries too; a table already over
+		// it may still shrink.
+		if total := len(next.Roles) + len(next.unknown); total > MaxRoles && total > len(current.Roles)+len(unknown) {
+			return &RoleInvalidError{Reason: fmt.Sprintf("at most %d roles are allowed", MaxRoles)}
+		}
 		slices.SortFunc(next.Roles, func(a, b Role) int { return strings.Compare(a.ID, b.ID) })
 		next.Revision++
-		if err := s.writeLocked(next); err != nil {
+		if err := s.writeLocked(next.RoleState, next.unknown); err != nil {
 			return err
 		}
-		out = next
+		out = next.RoleState
 		return nil
 	})
 	return out, err
 }
 
-// Replace sets the whole table.
+// Replace sets the whole table. Entries this version does not accept stay,
+// unless items has one with the same ID.
 func (s *RoleStore) Replace(items []Role, base *uint64) (RoleState, error) {
-	return s.update(base, func(next *RoleState) error {
+	return s.update(base, func(next *roleTable) error {
 		next.Roles = cloneRoles(items)
+		for _, item := range items {
+			next.dropUnknown(item.ID)
+		}
 		return nil
 	})
 }
 
 // Create adds one role; an empty ID gets a fresh one. An ID that exists is a
-// conflict.
+// conflict, an unknown entry's ID included.
 func (s *RoleStore) Create(item Role, base *uint64) (RoleState, error) {
 	if item.ID == "" {
 		item.ID = NewRoleID()
 	}
-	return s.update(base, func(next *RoleState) error {
-		if slices.ContainsFunc(next.Roles, func(r Role) bool { return r.ID == item.ID }) {
+	return s.update(base, func(next *roleTable) error {
+		if slices.ContainsFunc(next.Roles, func(r Role) bool { return r.ID == item.ID }) ||
+			slices.ContainsFunc(next.unknown, func(r unknownRole) bool { return r.id == item.ID }) {
 			return fmt.Errorf("%w: role ID already exists", ErrRoleConflict)
 		}
 		next.Roles = append(next.Roles, cloneRole(item))
@@ -357,7 +456,7 @@ func (s *RoleStore) Patch(id string, patch RolePatch) (RoleState, error) {
 			return RoleState{}, &RoleInvalidError{Reason: "model must be an object with provider, model and reasoning"}
 		}
 	}
-	return s.update(patch.BaseRevision, func(next *RoleState) error {
+	return s.update(patch.BaseRevision, func(next *roleTable) error {
 		i := slices.IndexFunc(next.Roles, func(r Role) bool { return r.ID == id })
 		if i < 0 {
 			return ErrRoleNotFound
@@ -388,14 +487,19 @@ func (s *RoleStore) Patch(id string, patch RolePatch) (RoleState, error) {
 	})
 }
 
-// Delete removes one role. Sessions keep their snapshots.
+// Delete removes one role, and any entry with its ID this version does not
+// accept. Sessions keep their snapshots.
 func (s *RoleStore) Delete(id string, base *uint64) (RoleState, error) {
 	if !ValidRoleID(id) {
 		return RoleState{}, ErrRoleNotFound
 	}
-	return s.update(base, func(next *RoleState) error {
+	return s.update(base, func(next *roleTable) error {
+		dropped := next.dropUnknown(id)
 		i := slices.IndexFunc(next.Roles, func(r Role) bool { return r.ID == id })
 		if i < 0 {
+			if dropped {
+				return nil
+			}
 			return ErrRoleNotFound
 		}
 		next.Roles = slices.Delete(next.Roles, i, i+1)

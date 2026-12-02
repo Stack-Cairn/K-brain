@@ -1601,8 +1601,14 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request, id string) {
 func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(), runID string, in protocol.PromptRequest, options protocol.RunOptions, sandboxPolicy *sandbox.Policy) {
 	progress := &runProgress{started: time.Now(), publish: rt.publish}
 	progress.phase("preparing")
+	// A read-only role gets no client tools at all: they run on the client
+	// without the gate, and their names may match the read-only list.
+	clientDefs := options.ClientTools
+	if options.ReadOnlyRole {
+		clientDefs = nil
+	}
 	rt.mu.Lock()
-	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withStartSessionTool(s.withSessionReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, options.ClientTools), rt.agent.WorkingDir, options), rt.id, options), rt, runID, in, options))
+	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withStartSessionTool(s.withSessionReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, clientDefs), rt.agent.WorkingDir, options), rt.id, options), rt, runID, in, options))
 	rt.mu.Unlock()
 	defer func() {
 		rt.mu.Lock()

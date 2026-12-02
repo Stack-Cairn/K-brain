@@ -687,16 +687,7 @@ func TestReadOnlyRoleOnEveryRunPath(t *testing.T) {
 		t.Fatalf("cron run = %v %s", ok, text)
 	}
 	assertReadOnlyOffer(t, model.lastOffered())
-	// Resuming the tail message of a stopped run.
-	messages := rt.agent.MessagesSnapshot()
-	tail := messages[len(messages)-1]
-	if tail.Role == "user" {
-		accepted, status, err := f.backend.startCanonicalRun(context.Background(), rt, protocol.PromptRequest{ConversationID: created.ID, ClientRequestID: "resume", Prompt: tail.Content, ResumeMessageID: tail.ID, Options: wideOptions()})
-		if err == nil && status == http.StatusAccepted {
-			waitForRunTerminal(t, f.base, created.ID, accepted.RunID)
-			assertReadOnlyOffer(t, model.lastOffered())
-		}
-	}
+	// Resuming a stopped run: TestReadOnlyRoleHoldsOnResume.
 	for _, name := range sideEffectTools {
 		if f.marked(name) {
 			t.Fatalf("%s ran", name)
@@ -721,6 +712,10 @@ func TestUnreadableRoleFailsClosed(t *testing.T) {
 		t.Fatalf("no role in %s", data)
 	}
 	if err := os.WriteFile(path, damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The role file beside the transcript is the copy that counts.
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "role.json"), []byte(`{"id":"writer","name":7}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f.run(t, created.ID, "damaged", wideOptions())

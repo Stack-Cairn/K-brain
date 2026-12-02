@@ -38,6 +38,8 @@ type summaryEntry struct {
 	external *ExternalRun
 	// reports is the child_reports.json version meta.PendingChildReports was read from.
 	reports fileStamp
+	// role is the role.json version meta.Role was read from.
+	role fileStamp
 }
 
 type summaryChangeEntry struct {
@@ -122,6 +124,7 @@ type sessionFile struct {
 	size    int64
 	modTime time.Time
 	reports fileStamp
+	role    fileStamp
 }
 
 func cloneSummaryUsage(usage ai.Usage) ai.Usage {
@@ -256,7 +259,7 @@ func (s *Store) scanSessionFiles() ([]sessionFile, error) {
 			return fmt.Errorf("session id %q is ambiguous", id)
 		}
 		seen[id] = true
-		files = append(files, sessionFile{id: id, path: path, size: info.Size(), modTime: info.ModTime(), reports: statFile(childReportsPathOf(path))})
+		files = append(files, sessionFile{id: id, path: path, size: info.Size(), modTime: info.ModTime(), reports: statFile(childReportsPathOf(path)), role: statFile(roleFilePathOf(path))})
 		return nil
 	}
 	for _, entry := range entries {
@@ -302,7 +305,7 @@ func (s *Store) readStableSummary(ctx context.Context, file sessionFile) (summar
 		if info.Mode().IsRegular() && info.Size() == current.size && info.ModTime().Equal(current.modTime) {
 			meta := cloneMeta(data.Meta)
 			meta.PendingChildReports = pendingChildReportRefs(current.path)
-			return summaryEntry{path: current.path, size: current.size, modTime: current.modTime, meta: meta, count: len(data.Messages), reports: file.reports}, nil
+			return summaryEntry{path: current.path, size: current.size, modTime: current.modTime, meta: meta, count: len(data.Messages), reports: file.reports, role: file.role}, nil
 		}
 		current.size, current.modTime = info.Size(), info.ModTime()
 	}
@@ -353,7 +356,7 @@ func (s *Store) syncSummariesLocked(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if cached, ok := s.summaries.entries[file.id]; ok && cached.path == file.path && cached.size == file.size && cached.modTime.Equal(file.modTime) {
+		if cached, ok := s.summaries.entries[file.id]; ok && cached.path == file.path && cached.size == file.size && cached.modTime.Equal(file.modTime) && cached.role.equal(file.role) {
 			if !cached.reports.equal(file.reports) {
 				// Only the pending child reports changed (possibly in another process).
 				cached.meta = cloneMeta(cached.meta)
@@ -555,7 +558,7 @@ func (s *Store) updateSummaryAfterWriteLocked(data *sessionData, path string) er
 		return nil
 	}
 	before, hadBefore := s.summaries.entries[data.Meta.ID]
-	after := summaryEntry{path: path, size: info.Size(), modTime: info.ModTime(), meta: cloneMeta(data.Meta), count: len(data.Messages), external: before.external}
+	after := summaryEntry{path: path, size: info.Size(), modTime: info.ModTime(), meta: cloneMeta(data.Meta), count: len(data.Messages), external: before.external, role: statFile(roleFilePathOf(path))}
 	// The reports live beside the transcript; a transcript write keeps them.
 	if hadBefore && before.path == path {
 		after.meta.PendingChildReports, after.reports = slices.Clone(before.meta.PendingChildReports), before.reports

@@ -205,12 +205,20 @@ func TestRoleStoreCorruptFileIsQuarantined(t *testing.T) {
 	if len(matches) != 1 {
 		t.Fatalf("quarantined files = %v", matches)
 	}
-	// A file that parses but breaks the rules is corrupt too.
+	// A file that parses but has an entry breaking the rules is not corrupt:
+	// the entry is left out (see roles_unknown_test.go).
 	if err := os.WriteFile(path, []byte(`{"revision":3,"roles":[{"id":"x/y","name":"n"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if _, found, err := store.Get("x"); err != nil || found {
+		t.Fatalf("invalid stored role = %v %v", found, err)
+	}
+	// A wrong top-level shape is corrupt.
+	if err := os.WriteFile(path, []byte(`{"revision":3,"roles":{"x":1}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := store.Get("x"); !errors.Is(err, ErrRolesCorrupt) {
-		t.Fatalf("invalid stored role = %v", err)
+		t.Fatalf("wrong shape = %v", err)
 	}
 }
 

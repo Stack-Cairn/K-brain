@@ -280,7 +280,8 @@ func applyRunOptionsWith(a *agent.Agent, options protocol.RunOptions, extra []to
 	}
 	if options.ReadOnlyRole {
 		// A read-only role offers only the read-only tools, whatever the
-		// options allow; client and extra tools included.
+		// options allow. Client tools never get here (executeRun drops
+		// them by source); this filters the other extra tools by name.
 		available = slices.DeleteFunc(available, func(t tools.Tool) bool { return !agent.ReadOnlyToolAllowed(t.Def.Function.Name) })
 	}
 	a.RunTools = available

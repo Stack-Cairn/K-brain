@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"regexp"
 	"testing"
 	"time"
@@ -188,6 +189,11 @@ func TestDamagedRoleSnapshotReadsAsReadOnly(t *testing.T) {
 			st := openChildTestStore(t)
 			id := createWithRole(t, st, testRoleSnapshot(RoleAccessDefault))
 			path := st.TranscriptPath(id)
+			// A session from before the role file: the transcript is the
+			// only copy (the role file wins when present).
+			if err := os.Remove(filepath.Join(filepath.Dir(path), roleFileName)); err != nil {
+				t.Fatal(err)
+			}
 			data, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)

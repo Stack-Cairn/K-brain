@@ -85,7 +85,7 @@ func (s *Store) metaLocked(id string) (Meta, error) {
 	}
 	if s.summaries != nil {
 		if entry, ok := s.summaries.entries[id]; ok && entry.path == path {
-			if info, err := os.Lstat(path); err == nil && info.Size() == entry.size && info.ModTime().Equal(entry.modTime) {
+			if info, err := os.Lstat(path); err == nil && info.Size() == entry.size && info.ModTime().Equal(entry.modTime) && statFile(roleFilePathOf(path)).equal(entry.role) {
 				return cloneMeta(entry.meta), nil
 			}
 		}

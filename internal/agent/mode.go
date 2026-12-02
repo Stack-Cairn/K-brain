@@ -25,7 +25,9 @@ func planToolAllowed(name string) bool {
 
 // ReadOnlyToolAllowed lists the tools a read-only session may use. It is
 // stricter than plan mode's list: no todo list and no ExitPlanMode. MCP,
-// plugin, host and client tools, subagent and StartSession are never in it.
+// plugin, host tools, subagent and StartSession are never in it. It matches
+// names only, so callers must keep client tools (which may take any free
+// name) away from a read-only agent; the backend drops them by source.
 func ReadOnlyToolAllowed(name string) bool {
 	switch name {
 	case "read", "grep", "glob", "list", "web_fetch", "web_search", "lsp", "question", "Read", "Image", "List", "Glob", "Grep", "AskUserQuestion", tools.ReadConversationToolName:

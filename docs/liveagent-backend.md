@@ -921,12 +921,14 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - 职位：`{id, name, description, prompt, enabled, avatar?: {glyph, color}, model?: {provider, model, reasoning?}, access?}`。校验：`id` 为 1～64 个 `[A-Za-z0-9_-]`，唯一；`name` 去掉首尾空白后 1～40 个字符，不含控制字符和格式字符（双向控制、零宽字符）；`description` 至多 200 个字符、`prompt` 至多 20000 个字符，除换行和制表符外不含控制字符；`access` 只能是空、`default`、`readonly`；`avatar.color` 是 `gray`、`red`、`orange`、`yellow`、`green`、`teal`、`blue`、`purple` 之一，`avatar.glyph` 1～8 个字符（至多 32 字节），只允许零宽连接符这一个格式字符；`model.model` 必填，`model.reasoning` 为空或 `off|minimal|low|medium|high|xhigh|max`。至多 128 个职位，可以同时启用多个。请求体上限 16 MiB，未知字段返回 400。
 - `revision` 每次写入加一。`baseRevision` 给出时必须等于当前修订号。错误响应不带文件路径等原始文件系统错误（500 只回“读写失败”，详情写日志）。
 - 共用一个数据目录的多个后端进程：每次读写都在 `roles.json.lock` 的跨进程文件锁里读取磁盘上的最新文件，写入先写临时文件再改名；并发的同 ID 创建只有一个成功，其余 409；并发删除只有一个成功，其余 404。
-- `roles.json` 读不出（损坏、超过 32 MiB、内容不合校验）时：`GET` 返回空表、修订号 0（记日志）；按 ID 取职位（创建会话时）返回 500；下一次写入先把它改名为 `roles.json.corrupt-<UTC 时间>`，写入一张修订号取当前毫秒时间的空表，再执行这次写入（`baseRevision` 按 0 比较）。坏文件里的职位不恢复。已有会话的职位快照不受影响。
+- 单个职位条目不合本版本的校验（例如新版本加的 `access` 值或颜色、重复的 ID）时，只有这一条不可用：`GET` 和按 ID 取职位都不出现它（记日志），用它的 ID 创建会话返回 400，其余职位照常。写入（创建、修改、删除别的职位、整体替换）把它的原始 JSON 原样留在文件里，排在其他职位后面；`DELETE /v1/roles/{id}` 能删掉它，整体替换里带同 ID 的职位时由新条目取代它，`POST` 用它的 ID 返回 409。128 个的上限把它也算进去（已经超限的表仍可以删减）。
+- `roles.json` 读不出（不是 JSON、顶层形状不对、超过 32 MiB）时：`GET` 返回空表、修订号 0（记日志）；按 ID 取职位（创建会话时）返回 500；下一次写入先把它改名为 `roles.json.corrupt-<UTC 时间>`，写入一张修订号取当前毫秒时间的空表，再执行这次写入（`baseRevision` 按 0 比较）。坏文件里的职位不恢复。已有会话的职位快照不受影响。
 
 会话：
 
 - `POST /v1/sessions` 新增 `role_id`。职位不存在或没启用返回 400，信息里写明职位 ID；ID 形状不对返回 400；后端没有职位表时返回 400；职位表读不出返回 500。职位配了模型时，会话的模型用职位的 `provider`/`model`，请求里的 `model` 被覆盖，返回的会话视图里是实际用的模型（`reasoning` 不由后端应用，客户端从职位表读取）。顶层会话和带 `parent_session_id` 的子会话都支持；子会话不继承父会话的职位。
-- 职位快照（`id`、`name`、`avatar`、`prompt`、`access`）和会话在同一次写入里创建。之后任何写入都不能设置、更换或去掉它：`PATCH /v1/sessions/{id}` 不接受 `role`/`role_id`（400），存储层拒绝任何改变快照的写入。复制（TUI 的 fork）和历史导入创建的会话没有职位；导入不能覆盖已有的带职位会话。
+- 职位快照（`id`、`name`、`avatar`、`prompt`、`access`）和会话一起创建：先写会话目录里的 `role.json`，再写 `session.jsonl`（元数据行里也有一份 `role`）；会话文件写失败时 `role.json` 一并删除。之后任何写入都不能设置、更换或去掉它：`PATCH /v1/sessions/{id}` 不接受 `role`/`role_id`（400），存储层拒绝任何改变快照的写入，`role.json` 写好后不再改写。复制（TUI 的 fork）和历史导入创建的会话没有职位，也没有 `role.json`；导入不能覆盖已有的带职位会话。删除会话时整个目录一起删除。
+- 读取时以 `role.json` 为准：不认识职位的旧版 K-brain/kn 改写会话文件时会丢掉 `role` 或写成 `null`，`role.json` 不受影响，职位和只读限制仍然有效；会话文件里的 `role` 与它不一致时也以它为准，下一次写入把会话文件改回来。`role.json` 读不出或形状不对（不是带 `id` 的对象）时按损坏的快照处理，即只读。没有 `role.json` 而会话文件里有 `role` 的会话（这一版之前创建的）沿用会话文件里的，下一次写入时补写 `role.json`。
 - 会话摘要（列表、快照、变化流的 `session`）和会话视图新增 `role: {id, name, avatar?, access?}`，不带提示词；`access` 为 `"readonly"` 时会话是只读的，否则省略。名字和字符去掉控制字符与格式字符。会话创建时变化流记一次 `upsert`，之后职位不再变化。
 - 每一轮运行（用户运行、唤醒、目标轮次、定时任务、队列、交办运行、子会话回报续跑、恢复）开始时，职位提示词作为本轮的系统提示附加，紧跟父子会话说明之后，不进历史：`## Session role` 加 `You are working in the role "<名字>".` 加提示词。名字压成一行、去掉控制字符和格式字符、至多 40 个字符；提示词去掉换行和制表符以外的控制字符和所有格式字符、至多 20000 个字符。只读职位另加一句只读说明。父子会话说明里不出现职位名。
 - kn 的终端界面、`kn run -resume/-continue` 和 ACP 拒绝继续带职位的会话（它们不应用职位）。
@@ -934,7 +936,7 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 只读职位（`access: "readonly"`）：
 
 - 只读工具名单：`read`、`grep`、`glob`、`list`、`web_fetch`、`web_search`、`lsp`、`question`、`Read`、`Image`、`List`、`Glob`、`Grep`、`AskUserQuestion`、`ReadConversation`。比计划模式更严：没有 `todowrite`、`ExitPlanMode`。MCP 工具、插件工具、宿主工具、客户端工具、`subagent`、`StartSession` 都不在内。
-- 生效在所有启动运行的路径上（都经过同一个受理入口）：受理时从会话元数据读职位，读不出时拒绝这一轮（500）。只读时，名单外的工具不提供给模型（含后台进程工具、客户端工具），工具闸门对名单外的工具一律拒绝（`this session's role is read-only; this tool is not available`）。这条检查排在权限模式（`full_access`、`always`、`auto_edit`）、`approval_policy: "auto"`、单个工具的 `allow`、记住的允许规则和只读自动允许、沙箱放行、电脑操作的后端允许之前；名单内的工具照常受权限模式、`deny` 策略、`deny`/`ask` 规则约束，取更严的一边。`child_sessions` 在只读会话里不提供 `StartSession`。
+- 生效在所有启动运行的路径上（都经过同一个受理入口）：受理时从会话元数据读职位，读不出时拒绝这一轮（500）。只读时不提供任何客户端工具（`options.client_tools` 整体忽略，按来源而不是按名字：客户端工具可以取后端没用的名字，如 `grep`，执行时也不经过工具闸门）；名单外的其他工具不提供给模型（含后台进程工具），工具闸门对名单外的工具一律拒绝（`this session's role is read-only; this tool is not available`）。这条检查排在权限模式（`full_access`、`always`、`auto_edit`）、`approval_policy: "auto"`、单个工具的 `allow`、记住的允许规则和只读自动允许、沙箱放行、电脑操作的后端允许之前；名单内的工具照常受权限模式、`deny` 策略、`deny`/`ask` 规则约束，取更严的一边。`child_sessions` 在只读会话里不提供 `StartSession`。
 - 快照里的 `access` 是本版本不认识的值，或快照损坏（读出时形状不对）时，按只读处理；损坏的快照写回时保持只读。
 - 权限模式照常取运行选项里的；只读不改变它。
 
