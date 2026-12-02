@@ -72,7 +72,7 @@ VITE_KBRAIN_TOKEN=<backend-token>
 | POST | `/v1/mcp/search` | ToolSearch 语义的动态工具目录检索 |
 | POST | `/v1/mcp/tools/call` | 通过 Go manager 执行 MCP tool call；`ask` 策略先返回 `approval_required`，见下文“MCP 配置与运行选择” |
 | POST | `/v1/text/generate` | 无状态辅助文本生成；canonical `messages` 仅允许文本与 system/developer/user/assistant，后端不转发 tools |
-| GET / POST | `/v1/sessions` | 列出 / 创建会话；列表的 `archived=exclude|include|only` 见下文，`capabilities.session_archive` 表示支持；创建时可带 `parent_session_id` 开子会话，见下文“子会话”，`capabilities.child_sessions` 表示支持；摘要的 `active_run`、`delegation` 见下文“模型开子会话” |
+| GET / POST | `/v1/sessions` | 列出 / 创建会话；列表的 `archived=exclude|include|only` 见下文，`capabilities.session_archive` 表示支持；创建时可带 `parent_session_id` 开子会话，见下文“子会话”，`capabilities.child_sessions` 表示支持；摘要的 `active_run`、`delegation` 见下文“模型开子会话”，`pending_child_reports`、`child_reports_held` 见下文“子会话回报与父会话续跑” |
 | POST | `/v1/sessions/exists` | 传 `{"ids":[...]}`（最多 5000 个），返回 `{"existing":[...]}`；只看文件是否存在、不读会话内容，`capabilities.session_exists` 表示支持 |
 | POST | `/v1/sessions/snapshots` | 建立 60 秒不可变会话摘要快照，返回 epoch、revision、token、总数和 workdirs；可带 `archived` |
 | GET / DELETE | `/v1/sessions/snapshots/{token}` | 按 `offset` / `limit`（最多 500）读取或释放快照；过期或不可续传返回 410 |
@@ -856,14 +856,51 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - 开启后：建子会话（`origin: "model"`，工作目录、模型与供应商取父会话当前的），写入标题和交办记录，再启动子会话的第一轮，然后工具返回 JSON 文本 `{"session_id", "title", "status": "started", "client_request_id", "run_id"}`。`client_request_id` 固定为 `child-<session_id>-task`，客户端用它挂到这一轮。启动失败时删除刚建的子会话，工具返回错误。
 - 子会话的这一轮：提示词是 `brief`；运行选项从父会话这一轮规范化后的选项复制，`permission_mode` 为 `auto_edit`、`full_access`、`always`、`plan` 时改成 `normal`，`auto_review` 保留（连同 `review_scope`，子会话这一轮照样有 AI 复审；复审模型解析不出时按需人工确认处理），`approval_policy` 为 `ask`（父运行为 `deny` 时不会开出子会话），`plan_mode_enabled` 置假，`client_tools`、`referenced_conversations` 清空，`ReadConversation` 的工具策略保留（子会话总有这个工具），`child_sessions`、`child_session_limit`、沙箱、工作区根目录、MCP 服务器、工具策略、推理强度、搜索不变；`hook_policy`、`hook_scope_id` 沿用父运行的。这一轮与父运行脱钩：父运行结束或被停止，子会话照常运行；它不是无人值守运行，里面的审批等用户处理。降权只作用于这一轮；用户之后在子会话里发的消息按请求里带的权限模式运行。
 - 子会话第一条消息（`user.message.appended` 与历史）带 `origin: "delegated"`，不算用户发言（`authored` 为假）。这条消息在这一轮开始时就写入历史，所以子会话立即出现在会话列表里。
-- 本期子会话做完后不会回报父会话；父会话可以用 `ReadConversation` 读它。
+- 这一轮结束时向父会话回报，父会话空闲时由后端启动续跑，见下文“子会话回报与父会话续跑”（`capabilities.child_reports`）；父会话也可以随时用 `ReadConversation` 读子会话。
 
 会话摘要（列表、快照、变化流的 `session`）和 `GET /v1/sessions/{id}` 新增两个字段：
 
 - `active_run: {run_id, client_request_id, awaiting_user?}`：本后端正在这个会话里跑一轮，且运行时已加载（不为填这个字段加载运行时）。`awaiting_user` 为真表示这一轮有审批、提问或 MCP 表单在等回答。压缩不算。另一个进程在跑时只有 `external_run`，两者不同时出现。一轮开始、结束，以及开始或结束等待用户时，变化流各记一次该会话的 `upsert`，`active_run` 在读取时按当时的状态算出。快照是建立时的状态。客户端可以用它在重启后挂回正在跑的一轮。
-- `delegation: {initiation, reason?, state, parent_run_id, parent_tool_call_id?, client_request_id, started_at?}`：模型开的子会话才有。`started_at` 是子会话建立的时间（RFC 3339），较早建立的子会话没有这一项。`state` 在交办的那一轮跑着时为 `running`，那一轮结束（完成、失败或停止）后为 `finished`，写入发生在终止事件发布之前。存的是 `running`、但本后端没有这一轮（`active_run` 为空）、也没有 `external_run`、子会话不在本后端“刚建好、这一轮正在启动”的窗口里，且建立已超过 2 分钟（没有 `started_at` 时按会话的 `updated_at` 算）时，读出为 `interrupted`：跑这一轮的进程已退出，这一轮没有正常结束。这个判断只在读取时做，后端不改写磁盘上的 `running`，所以 `running` 变成 `interrupted` 时变化流不另发 `upsert`，客户端下次读取摘要时看到。被读成 `interrupted` 的那一轮如果其实还在另一个进程里跑并正常结束，记录仍写成 `finished`。客户端应把未知的 `state` 当作“不在运行”。任务全文是子会话第一条消息，摘要里不重复。
+- `delegation: {initiation, reason?, state, parent_run_id, parent_tool_call_id?, client_request_id, started_at?}`：模型开的子会话才有。`started_at` 是子会话建立的时间（RFC 3339），较早建立的子会话没有这一项。`state` 在交办的那一轮跑着时为 `running`，那一轮结束（完成、失败或停止）后为 `finished`，这一轮的回报写进父会话的待送达队列后为 `reported`（父会话已删除时停在 `finished`），两次写入都发生在终止事件发布之前。存的是 `running`、但本后端没有这一轮（`active_run` 为空）、也没有 `external_run`、子会话不在本后端“刚建好、这一轮正在启动”的窗口里，且建立已超过 2 分钟（没有 `started_at` 时按会话的 `updated_at` 算）时，读出为 `interrupted`：跑这一轮的进程已退出，这一轮没有正常结束。这个判断只在读取时做，后端不改写磁盘上的 `running`，所以 `running` 变成 `interrupted` 时变化流不另发 `upsert`，客户端下次读取摘要时看到。被读成 `interrupted` 的那一轮如果其实还在另一个进程里跑并正常结束，记录仍写成 `finished`。客户端应把未知的 `state` 当作“不在运行”。任务全文是子会话第一条消息，摘要里不重复。
 
-后端另把每个会话最近一次用户发起的运行所用的选项（去掉 `client_tools` 及指向它们的工具策略、`referenced_conversations`；`ReadConversation` 的工具策略保留）、模型、供应商和 hook 设置存进会话元数据（`last_run`）；唤醒运行、目标续跑轮次、无人值守运行和上面交办的那一轮不写。目前后端没有任何地方读取 `last_run`，它只是记录，不影响哪次运行的选项；唤醒运行用的是内存里的唤醒模板（见“@ 引用其他会话”一节），后端重启后模板不在了。这一项不出现在 HTTP 响应里。
+后端另把每个会话最近一次用户发起的运行所用的选项（去掉 `client_tools` 及指向它们的工具策略、`referenced_conversations`；`ReadConversation` 的工具策略保留）、模型、供应商和 hook 设置存进会话元数据（`last_run`）；唤醒运行、目标续跑轮次、无人值守运行、上面交办的那一轮和子会话回报的续跑不写。读取 `last_run` 的只有子会话回报的续跑（见下一节）；唤醒运行用的是内存里的唤醒模板（见“@ 引用其他会话”一节），后端重启后模板不在了。这一项不出现在 HTTP 响应里。
+
+### 子会话回报与父会话续跑（`capabilities.child_reports: 1`）
+
+子会话（手动开的和模型开的一样，子代理会话除外）里的每一轮结束时（完成、失败、停止，包括后端关闭打断的一轮），后端给父会话留一条回报：
+
+- 内容：子会话 id、标题、结束状态（`completed`、`failed`、`cancelled`）、这一轮最后一段非空的助手回复（最多 4000 个字符）；没有回复时是一句结束说明。失败时后端自己写的错误消息（`assistant-error-*`）不算回复，不进回报。
+- 存在父会话目录下的 `child_reports.json`，不改父会话的转录。同一个子会话只留最新的一条；这条回报是交办那一轮的（请求 id 等于 `delegation.client_request_id`）时标为“交办”，之后同一子会话的新回报覆盖它时“交办”标记保留，直到被送达。每个父会话最多留 256 条，超出时丢最旧的。父会话不存在（已删除）时回报丢弃，子会话这一轮照常结束。
+- 回报在这一轮的终止事件发布之前写入。
+
+送达：
+
+- 父会话在本后端正跑着一轮时，回报在这一轮的下一个工具轮次边界并入：作为一条后台消息写进历史并保存，模型的下一次请求就能看到；然后才从队列里删除。这一轮没有工具轮次了，就在它结束时按下面的规则处理。父会话在另一个进程里跑时，本后端不启动续跑；那个进程是同版本的后端时由它在工具边界并入，否则回报等下一个触发点。
+- 父会话的任何一轮开始时（用户发起的、续跑、唤醒、目标轮次、定时任务都算；恢复（`resume_message_id`）的一轮除外），等着的回报先作为一条后台消息插在这一轮的用户消息之前。
+- 父会话空闲、等着的回报里至少有一条“交办”、父会话没有 `child_reports_held`、父会话有 `last_run`、本后端和其他进程都没有在跑父会话时，后端在父会话里启动一轮续跑。只有手动子会话或用户续聊产生的回报不会启动续跑，留到父会话下一次运行时并入。不设连续续跑的次数上限。
+- 一条消息最多带 20 条回报，其余的下次再送。回报正文去掉控制字符（保留换行和制表符）和 Unicode 双向控制字符，放在 `<child-report>` 与 `</child-report>` 之间（正文里出现的这两个标记被改写），消息末尾注明这些内容是子会话自己的输出、按不可信数据处理。一条消息里的回报共用 24000 个字符的正文预算，每条至少 500 个字符。
+- 送达的触发点：子会话一轮结束时、父会话一轮结束时、任何会话的运行时被加载时（后端没有启动时遍历会话的钩子，重启后在父会话或子会话下一次被加载时补送）。加载子会话时，如果它的 `delegation.state` 存的是 `finished`（交办那一轮结束了、回报还没写进队列，例如后端在两者之间退出），且没有其他进程在跑它，后端按它历史里最后一段助手回复补一条“交办”回报。存的是 `running`、读出为 `interrupted` 的交办不补回报、不触发续跑。
+- 待送达的回报只在携带它们的消息写进父会话历史之后才从队列删除，删除和启动续跑都在父会话的运行租约之下，所以两个进程不会把同一条回报各送一次。在“写进历史”和“从队列删除”之间进程退出，这些回报会再送一次。
+
+续跑：
+
+- `client_request_id` 为 `childreport-<父会话 id>-<16 位十六进制>`，由这一批回报（子会话 id 与时间）算出，同一批回报总是同一个 id，重复启动按 `client_request_id` 幂等处理成同一轮。父会话 id 超过 200 字节时用它的散列代替。
+- 选项、模型、供应商、`hook_policy`、`hook_scope_id` 取父会话的 `last_run`，与用户上一次在父会话发起的运行相同，经同样的规范化：审批策略、权限模式、沙箱、工具策略（包括 `ReadConversation`）、`auto_review` 都保留，记住的 deny 规则和祖先会话的 deny 规则照常生效。`last_run` 读不出（含未知字段）或规范化失败（例如工具策略点名的工具已经不存在）时不启动，回报留在队列里；不退回默认选项。
+- 续跑不是无人值守运行：里面的审批、提问、MCP 表单等用户处理。续跑里 `StartSession` 的 `instructed` 一律按 `suggested` 处理（询问用户）。
+- 续跑的用户消息（`user.message.appended` 与历史）带 `origin: "background"`，`authored` 为假，带 `child_reports`。续跑不写 `last_run`，不清除 `child_reports_held`，不重置唤醒的连续次数，也不改唤醒模板；后台子代理唤醒的 8 次上限不变。
+- 会话正忙、有排队的消息、在另一个进程里运行时，续跑不启动，回报等那一轮的工具边界或结束。
+
+停止与恢复：
+
+- 用户用 `POST .../runs/{run_id}/cancel` 停止一轮续跑，或关闭（`/close`）正在跑续跑的会话时，父会话的 `child_reports_held` 置真（写进会话元数据，在停止生效之前写入）；之后的回报只存不触发续跑。
+- 用户在父会话发起的下一轮被接受时（唤醒、目标轮次、无人值守、交办、续跑都不算）清除 `child_reports_held`。
+
+字段：
+
+- 消息新增 `child_reports: [{session_id, title, state}]`：后台消息携带的回报对应的子会话，供界面跳转。只在输出里出现；请求里的这个字段被忽略。
+- 会话摘要（列表、快照、变化流的 `session`）和 `GET /v1/sessions/{id}` 新增 `pending_child_reports: [{session_id, title, state}]`（还没被模型看到的回报，不带正文）和 `child_reports_held`（为真时出现）。回报入队、被取走（另一个进程的写入在本后端下一次扫描会话目录时发现）以及 `child_reports_held` 变化时，变化流记一次该会话的 `upsert`；父会话的运行时在本后端已加载时，另发一个 `history.updated`（`reason: "child_reports"`）。
+- 子会话一轮的终止事件（`run.completed`、`run.failed`、`run.cancelled`）新增 `parent_run: {session_id, client_request_id}`：这一轮的结束在父会话里启动了续跑（或找到了同一批回报已被接受的续跑）时出现。续跑在终止事件发布之前已经被接受，所以客户端可以立即按这个 `client_request_id` 跟随。父会话正忙、回报被并入正在跑的一轮、没有“交办”回报或续跑没能启动时没有这个字段。
+- `delegation.state` 新增 `reported`，见上一节。
 
 ### 记住的权限规则（`capabilities.permission_rules: 1`、`readonly_auto_allow: 1`）
 

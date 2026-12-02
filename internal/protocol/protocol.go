@@ -108,6 +108,19 @@ type SessionSummary struct {
 	// (capability model_child_sessions); the task text itself is the session's
 	// first message.
 	Delegation *SessionDelegation `json:"delegation,omitempty"`
+	// PendingChildReports lists the child-session reports the model has not
+	// seen yet, without their text; ChildReportsHeld is true while they do
+	// not start a run by themselves (capability child_reports).
+	PendingChildReports []MessageChildReport `json:"pending_child_reports,omitempty"`
+	ChildReportsHeld    bool                 `json:"child_reports_held,omitempty"`
+}
+
+// MessageChildReport names one child session report: the child, its title
+// and how its run ended ("completed", "failed" or "cancelled").
+type MessageChildReport struct {
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+	State     string `json:"state"`
 }
 
 // SessionActiveRun names the turn this backend is running in a session.
@@ -122,7 +135,8 @@ type SessionActiveRun struct {
 // SessionDelegation describes how a model handed a task to a child session.
 // Initiation is "instructed" (the user asked for it) or "suggested" (the user
 // approved the model's suggestion); State is "running" until the delegated run
-// ends, then "finished". A stored "running" with no run serving it (the
+// ends, then "finished", and "reported" once its report is queued for the
+// parent (capability child_reports). A stored "running" with no run serving it (the
 // process that ran it is gone) reads as "interrupted" once it is older than
 // two minutes. StartedAt is when the child was created; older sessions lack it.
 type SessionDelegation struct {
@@ -244,6 +258,9 @@ type Message struct {
 	// Authored exposes persisted user provenance for history display. It is
 	// output metadata; ToAIMessage does not trust clients to assign authorship.
 	Authored bool `json:"authored,omitempty"`
+	// ChildReports names the child sessions whose reports a background
+	// message carries (capability child_reports). Output only.
+	ChildReports []MessageChildReport `json:"child_reports,omitempty"`
 }
 
 type ContentBlock struct {
@@ -732,6 +749,15 @@ type RunTerminal struct {
 	// shutdown interrupted; it is absent when the run was stopped.
 	CancelReason string `json:"cancel_reason,omitempty"`
 	Usage        *Usage `json:"usage,omitempty"`
+	// ParentRun names the run this run's end started in the parent session
+	// to take its report (capability child_reports).
+	ParentRun *ParentRunRef `json:"parent_run,omitempty"`
+}
+
+// ParentRunRef names a run in a parent session by its client_request_id.
+type ParentRunRef struct {
+	SessionID       string `json:"session_id"`
+	ClientRequestID string `json:"client_request_id"`
 }
 
 // ErrorDetail is the structured form of a model failure. Kind is one of
@@ -1121,12 +1147,24 @@ func (e Event) Validate() error {
 // protocol shape. Use FromAIMessageValidated when malformed provider data must
 // be rejected instead of returned for inspection.
 // FromAIMessage converts a provider message into the canonical protocol shape.
+// FromAIChildReports converts the child report refs of a message or summary.
+func FromAIChildReports(refs []ai.ChildReportRef) []MessageChildReport {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]MessageChildReport, len(refs))
+	for i, ref := range refs {
+		out[i] = MessageChildReport{SessionID: ref.SessionID, Title: ref.Title, State: ref.State}
+	}
+	return out
+}
+
 func FromAIMessage(m ai.Message) Message {
 	model, provider := m.Model, ""
 	if left, right, ok := strings.Cut(m.Model, " @ "); ok {
 		model, provider = left, right
 	}
-	out := Message{ID: m.ID, Role: m.Role, ToolCallID: m.ToolCallID, Name: m.Name, Model: model, Provider: provider, Usage: FromAIUsage(m.Usage), HostedSearch: fromAIHostedSearch(m.HostedSearch), StopReason: string(m.StopReason), Error: m.Error, ErrorDetail: FromAIErrorDetail(m.ErrorDetail), CancelReason: m.CancelReason, CreatedAt: m.SentAt, Origin: m.Origin, Authored: m.Role == RoleUser && m.Authored}
+	out := Message{ID: m.ID, Role: m.Role, ToolCallID: m.ToolCallID, Name: m.Name, Model: model, Provider: provider, Usage: FromAIUsage(m.Usage), HostedSearch: fromAIHostedSearch(m.HostedSearch), StopReason: string(m.StopReason), Error: m.Error, ErrorDetail: FromAIErrorDetail(m.ErrorDetail), CancelReason: m.CancelReason, CreatedAt: m.SentAt, Origin: m.Origin, Authored: m.Role == RoleUser && m.Authored, ChildReports: FromAIChildReports(m.ChildReports)}
 	if m.Reasoning != "" {
 		out.Content = append(out.Content, ContentBlock{Type: ContentThinking, Text: m.Reasoning})
 	}

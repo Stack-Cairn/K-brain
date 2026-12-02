@@ -270,6 +270,9 @@ type runtimeSession struct {
 	// childStart serializes StartSession's count, create and start in this
 	// session, so parallel calls cannot all pass the running-children limit.
 	childStart sync.Mutex
+	// childReportRunID is the run id when the current run is a child report
+	// run (see child_reports.go); guarded by mu.
+	childReportRunID string
 }
 
 func New(opts Options) (*Server, error) {
@@ -952,6 +955,8 @@ func (s *Server) sessionSnapshotView(rt *runtimeSession, snap session.HistorySna
 		out.ActiveRun = rt.activeRunLocked()
 	}
 	out.SessionSummary = s.withDelegationState(out.SessionSummary)
+	// The snapshot is read from the transcript; the reports live beside it.
+	out.PendingChildReports = s.pendingChildReportsView(rt.id)
 	for _, msg := range snap.Messages {
 		out.Messages = append(out.Messages, protocol.FromAIMessage(msg))
 	}
@@ -982,6 +987,8 @@ func summary(meta session.Meta, count int) protocol.SessionSummary {
 		out.ForkedFrom, out.ForkSeq = meta.ForkedFrom, meta.ForkSeq
 		out.ParentSessionID, out.Origin = meta.ParentSessionID, meta.Origin
 		out.Delegation = delegationView(meta.Delegation)
+		out.PendingChildReports = protocol.FromAIChildReports(meta.PendingChildReports)
+		out.ChildReportsHeld = meta.ChildReportsHeld
 	}
 	return out
 }
@@ -1345,6 +1352,8 @@ func (s *Server) loadRuntime(id string, model protocol.ModelRef, cwd string) (*r
 	s.sessions[id] = rt
 	s.mu.Unlock()
 	adopted = true
+	// Catch up on reports a restart or another process left behind.
+	s.background.Go(func() { s.recoverChildReports(id) })
 	return rt, nil
 }
 
@@ -1853,7 +1862,8 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 		ctx = tools.WithFileMutationObserver(ctx, capture.capture)
 	}
 	delegated := isDelegatedRun(ctx)
-	if capture != nil || delegated {
+	carried := childReportRunReports(ctx)
+	if capture != nil || delegated || len(carried) > 0 {
 		ctx = agent.WithUserMessageObserver(ctx, func(message ai.Message) error {
 			if capture != nil {
 				capture.mu.Lock()
@@ -1866,6 +1876,11 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 				// Save the task at once: a new child session is listed only once it
 				// has a message, and its first step may wait on the user.
 				rt.saveRunStep()
+			}
+			if len(carried) > 0 {
+				// The reports leave the queue once the message carrying them is saved.
+				rt.saveRunStep()
+				s.removeDeliveredReports(rt.id, carried)
 			}
 			return nil
 		})
@@ -1909,7 +1924,11 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	}, OnToolOutput: toolOutput.update, OnUsage: func(u ai.Usage) {
 		_, _ = rt.publish(protocol.EventUsage, protocol.Usage{InputTokens: u.PromptTokens, OutputTokens: u.CompletionTokens, CachedTokens: u.Cached(), CacheWriteTokens: u.CacheWrite()}, "")
 	}}
-	ev = agent.FanIn(rt.recorder.Events(), ev, agent.Events{AtToolBoundary: rt.saveRunStep})
+	ev = agent.FanIn(rt.recorder.Events(), ev, agent.Events{AtToolBoundary: func() {
+		// Reports from child sessions join the turn before its next request.
+		s.foldChildReports(rt, carried)
+		rt.saveRunStep()
+	}})
 	var previews *previewTracker
 	if options.HTMLPreviews {
 		previews = newPreviewTracker(s, rt)
@@ -1937,9 +1956,15 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	if in.ResumeMessageID != "" {
 		_, err = rt.agent.ContinueUser(ctx, in.ResumeMessageID, ev)
 	} else {
+		// Reports waiting for this session come before the run's own message;
+		// a resumed run keeps its message last and takes them later.
+		s.foldChildReports(rt, carried)
 		turnCtx := ctx
 		if runtimePromptRun(ctx) {
 			turnCtx = agent.WithBackgroundNotice(ctx)
+			if len(carried) > 0 {
+				turnCtx = agent.WithTurnChildReports(turnCtx, session.ChildReportRefs(carried))
+			}
 		} else if delegated {
 			turnCtx = agent.WithDelegatedTask(ctx)
 		}
@@ -2026,6 +2051,9 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	finish := func(kind string, terminal protocol.RunTerminal) {
 		// Before the terminal event, so a client that sees it reads the new state.
 		s.finishDelegatedRun(ctx, rt, in.ClientRequestID)
+		// The report goes to the parent before the terminal event too, so the
+		// event names the parent run it started (parent_run).
+		terminal.ParentRun = s.reportChildRun(ctx, rt, in, terminal, assistantCount)
 		_, publishErr := rt.publish(kind, terminal, "")
 		rt.mu.Lock()
 		defer rt.mu.Unlock()
@@ -2287,7 +2315,12 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request, id, run strin
 	// Stopping a turn the backend started on its own also keeps it from starting
 	// another until someone else starts a run.
 	rt.holdWakesLocked(true, false)
+	reportRun := rt.childReportRunID == run
 	rt.mu.Unlock()
+	if reportRun {
+		// Held before the run ends, so its end does not start another.
+		s.holdChildReportRuns(id)
+	}
 	cancel()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -2301,6 +2334,9 @@ func (s *Server) closeSession(w http.ResponseWriter, r *http.Request, id string)
 	rt.mu.Lock()
 	// A closed session does not wake itself; the next run reopens delivery.
 	rt.holdWakesLocked(false, true)
+	if rt.cancel != nil && rt.childReportRunID != "" && rt.childReportRunID == rt.runID {
+		s.holdChildReportRuns(id)
+	}
 	if rt.cancel != nil {
 		rt.cancel()
 	}

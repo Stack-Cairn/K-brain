@@ -151,6 +151,12 @@ type healthCapabilities struct {
 	// active_run and delegation, and a delegated task message has origin
 	// "delegated".
 	ModelChildSessions int `json:"model_child_sessions"`
+	// ChildReports is 1 where every run that ends in a child session queues a
+	// report for its parent, a delegated task's report starts a run in an idle
+	// parent, messages carry child_reports, summaries carry
+	// pending_child_reports and child_reports_held, and run terminal events
+	// carry parent_run.
+	ChildReports int `json:"child_reports"`
 }
 
 // healthRunSandboxV1 describes per-run sandboxing (options.sandbox). Clients
@@ -279,6 +285,7 @@ func (s *Server) health() healthResponse {
 			ConversationReferences:      1,
 			ChildSessions:               1,
 			ModelChildSessions:          1,
+			ChildReports:                1,
 		},
 		HostBridge: s.hostBridge.status(),
 	}

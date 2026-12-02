@@ -88,6 +88,28 @@ func withoutDelegatedTask(ctx context.Context) context.Context {
 	return context.WithValue(ctx, delegatedTaskKey{}, false)
 }
 
+type turnChildReportsKey struct{}
+
+// WithTurnChildReports names the child session reports a background notice
+// turn (WithBackgroundNotice) carries; its user message records them.
+func WithTurnChildReports(ctx context.Context, reports []ai.ChildReportRef) context.Context {
+	return context.WithValue(ctx, turnChildReportsKey{}, reports)
+}
+
+func turnChildReports(ctx context.Context) []ai.ChildReportRef {
+	reports, _ := ctx.Value(turnChildReportsKey{}).([]ai.ChildReportRef)
+	return reports
+}
+
+// withoutTurnChildReports drops the reports once the turn's user message
+// carries them.
+func withoutTurnChildReports(ctx context.Context) context.Context {
+	if len(turnChildReports(ctx)) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, turnChildReportsKey{}, []ai.ChildReportRef(nil))
+}
+
 func WithUserMessageID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, userMessageIDKey{}, id)
 }

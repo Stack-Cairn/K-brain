@@ -45,7 +45,7 @@ Rules:
 - Use initiation "instructed" only when the user's message asks for a child session (or for work to be handed off to one). When you decide on your own that a child session would help, use "suggested" and give a one-sentence reason; the user is asked first and may start it, have you do the task here, or skip it.
 - The brief must be complete and self-contained. The child session does not see this conversation unless it reads it with ReadConversation, so include the goal, the relevant files and facts, constraints and what "done" means.
 
-The child session starts at once and runs on its own; this conversation goes on without waiting. It does not report back when it finishes: read it later with ReadConversation (its ID is in the result) if its outcome matters.`
+The child session starts at once and runs on its own; this conversation goes on without waiting. When it finishes, its last reply comes back to this conversation as a child session report, and this conversation may continue then. Read the child in full with ReadConversation (its ID is in the result) when the report is not enough.`
 
 var startSessionSchema = fmt.Sprintf(`{"type":"object","additionalProperties":false,"properties":{`+
 	`"title":{"type":"string","description":"Short title for the child session"},`+

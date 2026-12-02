@@ -70,14 +70,22 @@ type Meta struct {
 	Delegation *Delegation `json:"delegation,omitempty"`
 	// LastRun holds the options of the latest run the user started here.
 	LastRun *LastRunOptions `json:"last_run,omitempty"`
+	// ChildReportsHeld keeps child-session reports from starting a run here:
+	// set when the user stops such a run, cleared by the user's next run.
+	ChildReportsHeld bool `json:"child_reports_held,omitempty"`
+	// PendingChildReports lists the reports waiting in child_reports.json. It
+	// is filled from that file by the summary cache only, never written here.
+	PendingChildReports []ai.ChildReportRef `json:"-"`
 }
 
 // Delegation states. A delegation is interrupted when its run ended without
 // finishing: the process stopped while it was running, or it never started.
+// It is reported once the run's report is queued for the parent.
 const (
 	DelegationRunning     = "running"
 	DelegationFinished    = "finished"
 	DelegationInterrupted = "interrupted"
+	DelegationReported    = "reported"
 )
 
 // Delegation is the task a model handed to a child session with StartSession.
@@ -90,7 +98,7 @@ type Delegation struct {
 	ParentToolCall string `json:"parent_tool_call_id"`
 	// ClientRequestID is the request id of the delegated run.
 	ClientRequestID string `json:"client_request_id"`
-	State           string `json:"state"` // DelegationRunning | DelegationFinished | DelegationInterrupted
+	State           string `json:"state"` // DelegationRunning | DelegationFinished | DelegationInterrupted | DelegationReported
 	// StartedAt is when the child was created. Older files lack it.
 	StartedAt time.Time `json:"started_at,omitzero"`
 }

@@ -267,6 +267,18 @@ func (a *Agent) Steer(text string) { a.steer(pendingSteer{text: text}) }
 // adds to the history carries ai.OriginBackground.
 func (a *Agent) Notify(text string) { a.steer(pendingSteer{text: text, notice: true}) }
 
+// AppendNotice adds a background notice that carries child session reports
+// to the history at once. Callers own the turn: they call it from the turn's
+// own callbacks or before the turn starts, never from another goroutine while
+// a turn runs. Unlike Notify it never reaches OnOrphanedSteer.
+func (a *Agent) AppendNotice(text string, reports []ai.ChildReportRef) {
+	now := time.Now()
+	message := ai.Message{Role: "user", Content: text, Origin: ai.OriginBackground, SentAt: &now, PromptSnapshots: a.memoryOffMarks(), ChildReports: reports}
+	a.msgsMu.Lock()
+	a.Messages = append(a.Messages, message)
+	a.msgsMu.Unlock()
+}
+
 func (a *Agent) steer(s pendingSteer) {
 	// The running check and the append share a.mu with the end of a turn, so a
 	// message is either drained by that turn's teardown or handed to OnOrphanedSteer,
@@ -776,6 +788,7 @@ func (a *Agent) turnPending(ctx context.Context, input string, parts []ai.Conten
 		PromptContext: a.todoContext(), PromptSnapshots: a.contextSnapshots()}
 	if backgroundNotice(ctx) {
 		userMessage.Authored, userMessage.Origin = false, ai.OriginBackground
+		userMessage.ChildReports = turnChildReports(ctx)
 	} else if delegatedTask(ctx) {
 		userMessage.Authored, userMessage.Origin = false, ai.OriginDelegated
 	}
@@ -788,7 +801,7 @@ func (a *Agent) turnPending(ctx context.Context, input string, parts []ai.Conten
 	hookSnapshot := promptHookSnapshot(promptHook.AdditionalContext)
 	// The snapshot and the notice mark belong to this turn only; subagents, workflow
 	// agents and background tasks started by its tools inherit ctx and must not get them.
-	ctx = withoutDelegatedTask(withoutBackgroundNotice(withoutTurnSnapshot(ctx)))
+	ctx = withoutTurnChildReports(withoutDelegatedTask(withoutBackgroundNotice(withoutTurnSnapshot(ctx))))
 	if resumeID != "" {
 		userMessage.ID = resumeID
 	}

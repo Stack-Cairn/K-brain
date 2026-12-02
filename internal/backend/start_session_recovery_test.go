@@ -172,7 +172,8 @@ func TestOtherBackendDoesNotInterruptChildBeingStarted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.Delegation == nil || meta.Delegation.State != session.DelegationFinished {
+	// Reported: the run's end queued its report for the parent.
+	if meta.Delegation == nil || meta.Delegation.State != session.DelegationReported {
 		t.Fatalf("delegated run completed, stored delegation = %+v (another backend rewrote it while A was starting the run)", meta.Delegation)
 	}
 }

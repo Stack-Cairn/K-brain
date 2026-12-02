@@ -186,6 +186,11 @@ func (rt *runtimeSession) noteRunAcceptedLocked(ctx context.Context, in protocol
 		w.dispatching = false
 		return
 	}
+	// A child report run is the backend's too: it neither resets the wake
+	// streak nor replaces the user's template.
+	if isChildReportRun(ctx) {
+		return
+	}
 	w.streak, w.held = 0, false
 	template := wakeTemplate{hookPolicy: in.HookPolicy, hookScopeID: in.HookScopeID, unattended: isUnattendedRun(ctx)}
 	if in.Options != nil {

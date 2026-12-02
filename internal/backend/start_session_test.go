@@ -263,11 +263,12 @@ func TestStartSessionInstructedStartsChildWithoutAsking(t *testing.T) {
 	if err != nil || len(messages) == 0 || messages[0].Origin != ai.OriginDelegated || messages[0].Authored {
 		t.Fatalf("child history = %+v, %v", messages, err)
 	}
-	if meta.Delegation == nil || meta.Delegation.State != session.DelegationFinished {
+	// The run's end queued its report for the parent (capability child_reports).
+	if meta.Delegation == nil || meta.Delegation.State != session.DelegationReported {
 		t.Fatalf("delegation after the run = %+v", meta.Delegation)
 	}
 	view := getSession(t, base, child.ID)
-	if view.Delegation == nil || view.Delegation.State != session.DelegationFinished || view.Delegation.Initiation != "instructed" || view.ActiveRun != nil {
+	if view.Delegation == nil || view.Delegation.State != session.DelegationReported || view.Delegation.Initiation != "instructed" || view.ActiveRun != nil {
 		t.Fatalf("child view delegation %+v active %+v", view.Delegation, view.ActiveRun)
 	}
 	// The second level may still suggest children.
@@ -628,10 +629,10 @@ func TestStartSessionChildOutlivesStoppedParent(t *testing.T) {
 			last = change.Session
 		}
 	}
-	if last == nil || last.ActiveRun != nil || last.Delegation == nil || last.Delegation.State != session.DelegationFinished {
+	if last == nil || last.ActiveRun != nil || last.Delegation == nil || last.Delegation.State != session.DelegationReported {
 		t.Fatalf("changes feed for the child = %+v (all: %+v)", last, changes.Changes)
 	}
-	if meta, _ := store.Meta(result.SessionID); meta.Delegation.State != session.DelegationFinished {
+	if meta, _ := store.Meta(result.SessionID); meta.Delegation.State != session.DelegationReported {
 		t.Fatalf("delegation = %+v", meta.Delegation)
 	}
 	close(model.parentGate)

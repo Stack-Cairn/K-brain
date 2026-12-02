@@ -177,6 +177,7 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 	}
 	if runtimePromptRun(ctx) && in.ResumeMessageID == "" {
 		user.Origin = ai.OriginBackground
+		user.ChildReports = childReportRefs(childReportRunReports(ctx))
 	} else if isDelegatedRun(ctx) && in.ResumeMessageID == "" {
 		user.Origin = ai.OriginDelegated
 	}
@@ -196,6 +197,10 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 	runCtx, cancelRun := context.WithCancelCause(ctx)
 	cancel := func() { cancelRun(context.Canceled) }
 	rt.runID, rt.runDone, rt.cancel, rt.interruptRun = runID, false, cancel, cancelRun
+	rt.childReportRunID = ""
+	if isChildReportRun(ctx) {
+		rt.childReportRunID = runID
+	}
 	rt.checkpoint = newCheckpointCapture(s.eventDir, rt.id, runID, in.TurnID)
 	abort := func(err error) (protocol.RunAccepted, int, error) {
 		cancel()
@@ -220,6 +225,7 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 	rt.runLease, leaseHanded = lease, true
 	rt.noteRunAcceptedLocked(ctx, in)
 	s.recordLastRunLocked(ctx, rt, in)
+	s.releaseChildReportRunsLocked(ctx, rt)
 	s.noteRunStateChanged(rt)
 	rt.leases.Add(1)
 	rt.runWorkers.Add(1)
@@ -237,6 +243,8 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 		// next turn once no user work is waiting.
 		s.dispatchWakesLocked(rt)
 		rt.mu.Unlock()
+		// Reports that arrived after the run's last tool boundary.
+		s.background.Go(func() { s.deliverChildReports(rt.id) })
 	}()
 	return protocol.RunAccepted{Version: protocol.Version, ConversationID: rt.id, RunID: runID, AcceptedSeq: acceptedSeq}, http.StatusAccepted, nil
 }

@@ -50,6 +50,17 @@ type Message struct {
 	CancelReason string `json:"cancel_reason,omitempty"`
 
 	RewoundFrom string `json:"rewound_from,omitempty"`
+
+	// ChildReports names the child sessions whose reports a background notice
+	// carries. Display-only: requests never send it.
+	ChildReports []ChildReportRef `json:"child_reports,omitempty"`
+}
+
+// ChildReportRef names one child session report a message carries.
+type ChildReportRef struct {
+	SessionID string `json:"session_id"`
+	Title     string `json:"title,omitempty"`
+	State     string `json:"state"`
 }
 
 // OriginBackground marks a notice the runtime delivered on its own as a user-role
@@ -134,6 +145,7 @@ type messageWire struct {
 	ErrorDetail     *ErrorDetail     `json:"error_detail,omitempty"`
 	CancelReason    string           `json:"cancel_reason,omitempty"`
 	RewoundFrom     string           `json:"rewound_from,omitempty"`
+	ChildReports    []ChildReportRef `json:"child_reports,omitempty"`
 }
 
 func (m Message) MarshalJSON() ([]byte, error) {
@@ -148,6 +160,7 @@ func (m Message) MarshalJSON() ([]byte, error) {
 		Model:           m.Model, RewoundFrom: m.RewoundFrom,
 		StopReason: m.StopReason, RawStopReason: m.RawStopReason, Error: m.Error, ErrorDetail: m.ErrorDetail,
 		CancelReason: m.CancelReason,
+		ChildReports: m.ChildReports,
 	}
 	if len(m.Parts) > 0 {
 		// UnmarshalJSON lifts a leading text part into Content, so write the
@@ -182,6 +195,7 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	m.PromptSnapshots = raw.PromptSnapshots
 	m.StopReason, m.RawStopReason, m.Error, m.ErrorDetail = raw.StopReason, raw.RawStopReason, raw.Error, raw.ErrorDetail
 	m.CancelReason = raw.CancelReason
+	m.ChildReports = raw.ChildReports
 	// Written by MarshalJSON; dropping it here lost a reply's search sources on
 	// reload and made the stored encoding differ from the one in memory.
 	m.HostedSearch = raw.HostedSearch
