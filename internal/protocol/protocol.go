@@ -122,7 +122,8 @@ type SessionActiveRun struct {
 // SessionDelegation describes how a model handed a task to a child session.
 // Initiation is "instructed" (the user asked for it) or "suggested" (the user
 // approved the model's suggestion); State is "running" until the delegated run
-// ends, then "finished".
+// ends, then "finished". A stored "running" with no run serving it (the
+// process that ran it is gone) reads as "interrupted".
 type SessionDelegation struct {
 	Initiation       string `json:"initiation"`
 	Reason           string `json:"reason,omitempty"`

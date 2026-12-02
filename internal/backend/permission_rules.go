@@ -11,6 +11,7 @@ import (
 	"github.com/Stack-Cairn/K-brain/internal/approval"
 	"github.com/Stack-Cairn/K-brain/internal/permissions"
 	"github.com/Stack-Cairn/K-brain/internal/protocol"
+	"github.com/Stack-Cairn/K-brain/internal/session"
 	"github.com/Stack-Cairn/K-brain/internal/tools"
 )
 
@@ -56,6 +57,12 @@ func (s *Server) ruleSets(sessionID, root string) ([]permissions.RuleSet, error)
 		sets = append(sets, set)
 	}
 	add(permissions.LoadRuleSet(s.sessionRulesPath(sessionID), permissions.ScopeSession))
+	// Inherited deny rules found before a read error still count.
+	inherited, err := s.ancestorDenyRules(sessionID)
+	sets = append(sets, inherited)
+	if err != nil {
+		errs = append(errs, err)
+	}
 	if s.permissionDir != "" {
 		if root != "" {
 			if path, err := permissions.ProjectRulesPathIn(s.permissionDir, root); err == nil {
@@ -65,6 +72,49 @@ func (s *Server) ruleSets(sessionID, root string) ([]permissions.RuleSet, error)
 		add(permissions.LoadUserRulesIn(s.permissionDir))
 	}
 	return sets, errors.Join(errs...)
+}
+
+// maxInheritedRuleDepth bounds the parent chain whose session deny rules apply.
+const maxInheritedRuleDepth = 3
+
+// ancestorDenyRules collects the session-scope deny rules of sessionID's parent
+// chain, read on every evaluation so a deny added to a parent later still
+// reaches its children. Allow and ask rules stay with their own session.
+func (s *Server) ancestorDenyRules(sessionID string) (permissions.RuleSet, error) {
+	out := permissions.RuleSet{Scope: permissions.ScopeSession}
+	if s.store == nil || !validID(sessionID) {
+		return out, nil
+	}
+	meta, err := s.store.Meta(sessionID)
+	if err != nil {
+		// The session's own rules decide; an unknown session has no parents.
+		return out, nil
+	}
+	seen := map[string]bool{sessionID: true}
+	var errs []error
+	parent := meta.ParentSessionID
+	for depth := 0; parent != "" && depth < maxInheritedRuleDepth && !seen[parent] && validID(parent); depth++ {
+		seen[parent] = true
+		parentMeta, err := s.store.Meta(parent)
+		if errors.Is(err, session.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
+		set, err := permissions.LoadRuleSet(s.sessionRulesPath(parent), permissions.ScopeSession)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		for _, rule := range set.Rules {
+			if rule.Effect == permissions.Deny {
+				out.Rules = append(out.Rules, rule)
+			}
+		}
+		parent = parentMeta.ParentSessionID
+	}
+	return out, errors.Join(errs...)
 }
 
 // evaluateRules decides a gated call from the remembered rules. When a rules file

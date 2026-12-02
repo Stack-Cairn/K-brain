@@ -808,7 +808,7 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 
 - `id` 是客户端的会话 id（与链接里的一致），`session_id` 是该会话在 K-brain 的会话 id，`title` 是显示标题。每项是对象，以后可以加字段；条目里的未知字段和旧版后端一样按 400（未知字段）拒绝，客户端必须先确认 `conversation_references == 1`。
 - 校验只看形状，不检查会话是否存在（排队请求稍后重放时不会因为会话已删除而失败）：最多 3 项，多了返回 400 `options.referenced_conversations allows at most 3 conversations`；`id`、`session_id` 去掉首尾空白后不能为空、不超过 256 个字符、不含控制字符；`title` 去掉首尾空白后不超过 240 个字符，为空时用 `id`。同一 `id` 只保留第一项；`session_id` 等于本次运行所在会话的条目直接丢弃。
-- 授权范围只有带该选项的这次运行。同一目标（goal）的后续轮次沿用发起轮的选项，因此仍可读取；后台唤醒运行（wait 结果、后台任务报告等）不继承它，定时任务也不带它；唤醒运行沿用发起运行的其余选项，只去掉 `options.tools` 里为 `ReadConversation` 设的策略。子代理不继承 `ReadConversation`。
+- 授权范围只有带该选项的这次运行。同一目标（goal）的后续轮次沿用发起轮的选项，因此仍可读取；后台唤醒运行（wait 结果、后台任务报告等）不继承它，定时任务也不带它；唤醒运行沿用发起运行的其余选项，只去掉 `options.tools` 里为 `ReadConversation` 设的策略；但唤醒运行开始时会话已是父子会话（有父会话或子会话，按开始时判断）的，发起运行对 `ReadConversation` 的 deny/ask（含 `disabled`）保留。子代理不继承 `ReadConversation`。
 - 规范化后仍有条目的运行多一个模型工具 `ReadConversation`；`options.tools` 这时可以为它设置策略，`options.client_tools` 不能再声明同名工具（400）。没有条目时它不存在，为它设置策略照旧返回 400（未知工具）。后端没有会话存储时同样没有这个工具：条目通过形状校验后被丢弃。工具只读，不请求审批，Plan 模式下可用；`chat` 模式下与其他工具一样不提供。
 - 参数：`conversation_id`（必填，链接里的 `id`，也接受已授权条目的 `session_id`；带 `conversation:` 前缀时，前缀后的部分一律当作 `encodeURIComponent(id)`：按 `decodeURIComponent` 的规则百分号解码一次后匹配，只有解码失败（百分号转义不合法）时才按原样匹配，最后再按整个输入原样匹配；不带前缀时完全一致的匹配优先，其次解码一次后匹配；先比对 `id`，再比对 `session_id`；`+` 不当作空格，不做第二次解码）、`max_turns`（1～20，默认 8）、`cursor`（上一次结果的 `next_cursor`）。未授权的 id 返回工具错误 `that conversation was not selected through the current message's @ menu`；会话已删除时返回工具错误，运行本身不失败。
 - 数据来自被引用会话已保存的历史（直接读会话存储，不加载运行时，不写入）。每页取 `max_turns` 条原始消息往前翻，凑够 `max_turns` 个回合或翻满 8 页为止（翻满 8 页仍没有回合时继续往前翻，直到找到回合或到达开头）；收集到的回合多于 `max_turns` 时，窗口改从最新 `max_turns` 个回合中最旧的一个开始，被截掉的回合用 `next_cursor` 往前翻取回，每页返回的回合永远不超过 `max_turns`。窗口开头可能得到没有提问的回合。用户输入的消息开始一个回合；运行时代为送达的 `origin: "background"` 通知不算用户发言，直接略过，其后的回复留在当前回合；系统消息和用户消息上后端附加的请求上下文不返回；工具结果从不返回，只计入 `filtered_tool_result_count`，并把对应调用标为 `completed` 或 `error`（调用的 `exit_code` 非 0 或结果以 `Error: ` 开头）；窗口内记录的压缩摘要放进 `summaries`。
@@ -851,21 +851,23 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - 运行的 `approval_policy` 为 `"deny"`，或记住的 deny 规则命中 `StartSession` 时，两种 `initiation` 都不开子会话、不询问，工具返回错误。记住的 allow、ask 规则不起作用。
 - `suggested` 一律询问用户，不看权限模式、工具策略和记住的 allow 规则：发 `permission.requested`，`tool` 为 `StartSession`，`description` 为 `Open a child session: <title>`，带 `detail: {kind: "start_session", title, brief, reason}`，`options` 固定三项：`allow_once`（kind `allow_once`，开启）、`do_here`（kind `reject_once`，在本会话做）、`reject`（kind `reject_once`，不做）。客户端回答“在本会话做”时发 `decision: "reject"` 并带 `reason: "do_here"`；其它 `reject` 都算“不做”。没有 `suggestion`，不能“总是允许”。
 - `chat` 模式或 `approval_policy: "deny"` 下不询问，工具返回错误；无人值守运行同样返回错误（没有人能回答）。
-- `permission_mode: "auto_review"` 下，AI 复审不审 `StartSession` 的调用和结果：不另弹通用审批，结果不会被替换。
+- `permission_mode: "auto_review"` 下，会询问用户的 `StartSession` 调用（`suggested`，以及按 `suggested` 处理的 `instructed`）不经 AI 复审，只弹上面这张卡；直接开子会话的 `instructed` 调用照常经 AI 复审，复审判定需人工确认时（包括本轮更早的工具输出未通过复审）先弹通用审批。`StartSession` 的结果不经输出复审，不会被替换。
 - 用户选“在本会话做”，工具返回 `The user wants this handled in the current conversation instead of a child session. Do the task yourself now.`；选“不做”返回 `The user declined this child session. Skip this task unless they ask again.`。两者都不建会话。
 - 开启后：建子会话（`origin: "model"`，工作目录、模型与供应商取父会话当前的），写入标题和交办记录，再启动子会话的第一轮，然后工具返回 JSON 文本 `{"session_id", "title", "status": "started", "client_request_id", "run_id"}`。`client_request_id` 固定为 `child-<session_id>-task`，客户端用它挂到这一轮。启动失败时删除刚建的子会话，工具返回错误。
-- 子会话的这一轮：提示词是 `brief`；运行选项从父会话这一轮规范化后的选项复制，`permission_mode` 为 `auto_edit`、`full_access`、`always`、`auto_review` 时改成 `normal`，`approval_policy` 为 `ask`（父运行为 `deny` 时不会开出子会话），`plan_mode_enabled` 置假，`client_tools`、`referenced_conversations` 清空，`ReadConversation` 的工具策略保留（子会话总有这个工具），`child_sessions`、`child_session_limit`、沙箱、工作区根目录、MCP 服务器、工具策略、推理强度、搜索不变；`hook_policy`、`hook_scope_id` 沿用父运行的。这一轮与父运行脱钩：父运行结束或被停止，子会话照常运行；它不是无人值守运行，里面的审批等用户处理。降权只作用于这一轮；用户之后在子会话里发的消息按请求里带的权限模式运行。
+- 子会话的这一轮：提示词是 `brief`；运行选项从父会话这一轮规范化后的选项复制，`permission_mode` 为 `auto_edit`、`full_access`、`always`、`plan` 时改成 `normal`，`auto_review` 保留（连同 `review_scope`，子会话这一轮照样有 AI 复审；复审模型解析不出时按需人工确认处理），`approval_policy` 为 `ask`（父运行为 `deny` 时不会开出子会话），`plan_mode_enabled` 置假，`client_tools`、`referenced_conversations` 清空，`ReadConversation` 的工具策略保留（子会话总有这个工具），`child_sessions`、`child_session_limit`、沙箱、工作区根目录、MCP 服务器、工具策略、推理强度、搜索不变；`hook_policy`、`hook_scope_id` 沿用父运行的。这一轮与父运行脱钩：父运行结束或被停止，子会话照常运行；它不是无人值守运行，里面的审批等用户处理。降权只作用于这一轮；用户之后在子会话里发的消息按请求里带的权限模式运行。
 - 子会话第一条消息（`user.message.appended` 与历史）带 `origin: "delegated"`，不算用户发言（`authored` 为假）。这条消息在这一轮开始时就写入历史，所以子会话立即出现在会话列表里。
 - 本期子会话做完后不会回报父会话；父会话可以用 `ReadConversation` 读它。
 
 会话摘要（列表、快照、变化流的 `session`）和 `GET /v1/sessions/{id}` 新增两个字段：
 
 - `active_run: {run_id, client_request_id, awaiting_user?}`：本后端正在这个会话里跑一轮，且运行时已加载（不为填这个字段加载运行时）。`awaiting_user` 为真表示这一轮有审批、提问或 MCP 表单在等回答。压缩不算。另一个进程在跑时只有 `external_run`，两者不同时出现。一轮开始、结束，以及开始或结束等待用户时，变化流各记一次该会话的 `upsert`，`active_run` 在读取时按当时的状态算出。快照是建立时的状态。客户端可以用它在重启后挂回正在跑的一轮。
-- `delegation: {initiation, reason?, state, parent_run_id, parent_tool_call_id?, client_request_id}`：模型开的子会话才有。`state` 在交办的那一轮跑着时为 `running`，那一轮结束（完成、失败或停止）后为 `finished`，写入发生在终止事件发布之前。任务全文是子会话第一条消息，摘要里不重复。
+- `delegation: {initiation, reason?, state, parent_run_id, parent_tool_call_id?, client_request_id}`：模型开的子会话才有。`state` 在交办的那一轮跑着时为 `running`，那一轮结束（完成、失败或停止）后为 `finished`，写入发生在终止事件发布之前。存的是 `running`、但本后端没有这一轮（`active_run` 为空）、也没有 `external_run`、且子会话不在“刚建好、这一轮正在启动”的短窗口里时，读出为 `interrupted`：跑这一轮的进程已退出，这一轮没有正常结束。后端启动后第一次被读会话列表、快照或变化流时，把磁盘上这类记录一次性改写成 `interrupted`，变化流各记一次 `upsert`。客户端应把未知的 `state` 当作“不在运行”。任务全文是子会话第一条消息，摘要里不重复。
 
-后端另把每个会话最近一次用户发起的运行所用的选项（去掉 `client_tools`、`referenced_conversations`）、模型、供应商和 hook 设置存进会话元数据（`last_run`），供后端自己启动的运行使用；唤醒运行、目标续跑轮次、无人值守运行和上面交办的那一轮不写。这一项不出现在 HTTP 响应里。
+后端另把每个会话最近一次用户发起的运行所用的选项（去掉 `client_tools` 及指向它们的工具策略、`referenced_conversations`；`ReadConversation` 的工具策略保留，用这些选项启动运行时，若那一轮没有这个工具须自行去掉）、模型、供应商和 hook 设置存进会话元数据（`last_run`），供后端自己启动的运行使用；唤醒运行、目标续跑轮次、无人值守运行和上面交办的那一轮不写。这一项不出现在 HTTP 响应里。
 
 ### 记住的权限规则（`capabilities.permission_rules: 1`、`readonly_auto_allow: 1`）
+
+子会话继承祖先会话（沿 `parent_session_id` 向上最多 3 层，父会话已删除即停）的会话级 **deny** 规则，评估时实时读取，父会话之后新加的 deny 也对已有的子会话生效；allow、ask 规则不继承。
 
 规则写法参照 Claude Code：`Bash(npm test:*)` 前缀、`Bash(git status)` 精确、`Edit(src/**)` 项目内路径（Write/Edit 共用）、`mcp__srv__tool` 整个工具；规则引擎在 `internal/permissions`，TUI、ACP 与 HTTP 后端共用。复合命令每一段都要被规则或只读判定覆盖才放行；命令替换、子 shell、写文件重定向、包装命令等看不清的命令不受 allow 规则影响。
 

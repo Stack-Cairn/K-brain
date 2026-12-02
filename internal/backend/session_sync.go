@@ -88,6 +88,7 @@ func (s *Server) pruneHTTPSnapshotsLocked(now time.Time) {
 }
 
 func (s *Server) createSessionSnapshot(w http.ResponseWriter, r *http.Request) {
+	s.settleStaleDelegations()
 	archive, err := archiveQuery(r)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -264,6 +265,7 @@ func uint64Query(r *http.Request, key string) (uint64, error) {
 }
 
 func (s *Server) sessionChanges(w http.ResponseWriter, r *http.Request) {
+	s.settleStaleDelegations()
 	since, err := uint64Query(r, "since")
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())

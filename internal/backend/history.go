@@ -115,6 +115,7 @@ func archiveQuery(r *http.Request) (session.ArchiveFilter, error) {
 }
 
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
+	s.settleStaleDelegations()
 	page, err := intQuery(r, "page", 1, 1, int(^uint(0)>>1))
 	if err != nil {
 		writeJSONError(w, 400, err.Error())

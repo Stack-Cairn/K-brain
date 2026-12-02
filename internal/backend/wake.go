@@ -43,6 +43,10 @@ type wakeTemplate struct {
 	hookPolicy  string
 	hookScopeID string
 	unattended  bool
+	// readConversation keeps the deny or ask the accepted run set for
+	// ReadConversation when options dropped it with the references. A wake run
+	// in a family session (decided when it starts) still has the tool.
+	readConversation *protocol.ToolSelection
 }
 
 type wakeState struct {
@@ -142,7 +146,7 @@ func (s *Server) startWakeRun(rt *runtimeSession, texts []string, template wakeT
 		ConversationID:  rt.id,
 		ClientRequestID: "wake-" + newRunID(),
 		Prompt:          strings.Join(texts, "\n\n"),
-		Options:         template.options,
+		Options:         s.wakeRunOptions(rt.id, template),
 		HookPolicy:      template.hookPolicy,
 		HookScopeID:     template.hookScopeID,
 	}
@@ -196,9 +200,65 @@ func (rt *runtimeSession) noteRunAcceptedLocked(ctx context.Context, in protocol
 		// The user authorized referenced conversations for this message only;
 		// a wake run is not that message. Goal rounds keep them (continueGoal).
 		options.ReferencedConversations, options.Tools = nil, withoutReadConversationPolicy(in.Options)
+		if options.Tools != in.Options.Tools {
+			template.readConversation = readConversationRestriction(in.Options.Tools)
+		}
 		template.options = &options
 	}
 	w.template = template
+}
+
+// wakeRunOptions are the options of a wake run in sessionID. A family session
+// gives the run ReadConversation without references, so the accepted run's
+// deny or ask for it applies again. Family is checked now: the session may
+// have gained its first child after the template was taken.
+func (s *Server) wakeRunOptions(sessionID string, template wakeTemplate) *protocol.RunOptions {
+	if template.options == nil || template.readConversation == nil || !s.hasConversationFamily(sessionID) {
+		return template.options
+	}
+	options := *template.options
+	options.Tools = withReadConversationRestriction(options.Tools, template.readConversation)
+	return &options
+}
+
+// readConversationRestriction is the part of selection that limits
+// ReadConversation (a deny or ask policy, or a Disabled entry), or nil.
+func readConversationRestriction(selection *protocol.ToolSelection) *protocol.ToolSelection {
+	if selection == nil {
+		return nil
+	}
+	name := tools.ReadConversationToolName
+	out := &protocol.ToolSelection{Policies: map[string]string{}}
+	switch policy := selection.Policies[name]; policy {
+	case "deny", "ask":
+		out.Policies[name] = policy
+	}
+	if slices.Contains(selection.Disabled, name) {
+		out.Policies[name] = "deny"
+	}
+	if len(out.Policies) == 0 {
+		return nil
+	}
+	return out
+}
+
+// withReadConversationRestriction returns a copy of selection with the
+// ReadConversation restriction added; the stricter policy wins.
+func withReadConversationRestriction(selection, restriction *protocol.ToolSelection) *protocol.ToolSelection {
+	name := tools.ReadConversationToolName
+	out := &protocol.ToolSelection{Policies: map[string]string{}}
+	if selection != nil {
+		out.Policies = maps.Clone(selection.Policies)
+		if out.Policies == nil {
+			out.Policies = map[string]string{}
+		}
+		out.Enabled = slices.DeleteFunc(slices.Clone(selection.Enabled), func(n string) bool { return n == name })
+		out.Disabled = slices.DeleteFunc(slices.Clone(selection.Disabled), func(n string) bool { return n == name })
+	}
+	if out.Policies[name] != "deny" {
+		out.Policies[name] = restriction.Policies[name]
+	}
+	return out
 }
 
 // withoutReadConversationPolicy returns options.Tools for a run that no longer

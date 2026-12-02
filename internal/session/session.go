@@ -72,10 +72,12 @@ type Meta struct {
 	LastRun *LastRunOptions `json:"last_run,omitempty"`
 }
 
-// Delegation states.
+// Delegation states. A delegation is interrupted when its run ended without
+// finishing: the process stopped while it was running, or it never started.
 const (
-	DelegationRunning  = "running"
-	DelegationFinished = "finished"
+	DelegationRunning     = "running"
+	DelegationFinished    = "finished"
+	DelegationInterrupted = "interrupted"
 )
 
 // Delegation is the task a model handed to a child session with StartSession.
@@ -88,7 +90,7 @@ type Delegation struct {
 	ParentToolCall string `json:"parent_tool_call_id"`
 	// ClientRequestID is the request id of the delegated run.
 	ClientRequestID string `json:"client_request_id"`
-	State           string `json:"state"` // DelegationRunning | DelegationFinished
+	State           string `json:"state"` // DelegationRunning | DelegationFinished | DelegationInterrupted
 }
 
 // LastRunOptions are the request settings of a run, without the parts that

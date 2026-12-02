@@ -137,6 +137,13 @@ type Server struct {
 	snapshots           map[string]sessionHTTPSnapshot
 	snapshotBuilders    int
 	snapshotBuildCancel context.CancelFunc
+	// startingChildren holds the child sessions StartSession has created and
+	// whose delegated run has not started yet; their running delegation is
+	// not stale.
+	startingChildren sync.Map
+	// staleDelegations settles once, on the first session list, snapshot or
+	// change read, the delegations a previous process left running.
+	staleDelegations sync.Once
 	// background tracks the server's own goroutines that are not runs (wake
 	// dispatch, deferred event writes); Close waits for them.
 	background goGroup
@@ -947,6 +954,7 @@ func (s *Server) sessionSnapshotView(rt *runtimeSession, snap session.HistorySna
 		// The caller holds rt.mu.
 		out.ActiveRun = rt.activeRunLocked()
 	}
+	out.SessionSummary = s.withDelegationState(out.SessionSummary)
 	for _, msg := range snap.Messages {
 		out.Messages = append(out.Messages, protocol.FromAIMessage(msg))
 	}
@@ -1775,7 +1783,9 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	if reviewer != nil {
 		hooks := reviewer.Hooks(gate)
 		if options.ChildSessions {
-			hooks = withoutStartSessionReview(hooks)
+			hooks = withoutStartSessionReview(hooks, func(callCtx context.Context, args json.RawMessage) bool {
+				return s.startSessionAsksUser(callCtx, rt, options, args)
+			})
 		}
 		ctx = tools.WithReview(ctx, hooks)
 	}

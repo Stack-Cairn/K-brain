@@ -401,7 +401,7 @@ func TestChildRunOptionsCapPermissions(t *testing.T) {
 		Tools:                   &protocol.ToolSelection{Policies: map[string]string{"Browser": "allow", "Bash": "ask"}},
 		ChildSessions:           true, ChildSessionLimit: 3,
 	}
-	for mode, want := range map[string]string{permissions.AutoEdit: permissions.Normal, permissions.FullAccess: permissions.Normal, permissions.Always: permissions.Normal, permissions.AutoReview: permissions.Normal, permissions.Normal: permissions.Normal, "": ""} {
+	for mode, want := range map[string]string{permissions.AutoEdit: permissions.Normal, permissions.FullAccess: permissions.Normal, permissions.Always: permissions.Normal, permissions.AutoReview: permissions.AutoReview, permissions.Normal: permissions.Normal, "": ""} {
 		parent.PermissionMode = mode
 		out := childRunOptions(parent)
 		if out.PermissionMode != want {

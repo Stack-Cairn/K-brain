@@ -110,17 +110,21 @@ func (s *Server) withStartSessionTool(extra []tools.Tool, rt *runtimeSession, ru
 	return append(extra, tool)
 }
 
-// withoutStartSessionReview exempts StartSession from the AI review in both
-// phases: the tool decides its own permission (it asks the user itself) and
-// its result is the backend's, not untrusted output. Only runs with
+// withoutStartSessionReview exempts from the AI action review only the
+// StartSession calls that will ask the user (askStartSession needs a person
+// anyway); an instructed call that would open a child at once is reviewed like
+// any action, so a tainted run still asks first. Its result is the backend's,
+// not untrusted output, and skips the output review. Only runs with
 // child_sessions use it; their options cannot name a client tool StartSession.
-func withoutStartSessionReview(hooks tools.ReviewHooks) tools.ReviewHooks {
+func withoutStartSessionReview(hooks tools.ReviewHooks, asksUser func(context.Context, json.RawMessage) bool) tools.ReviewHooks {
 	before, after := hooks.Before, hooks.After
 	return tools.ReviewHooks{
 		Before: func(ctx context.Context, name string, args json.RawMessage) (context.Context, error) {
-			if name == StartSessionToolName {
-				// No review approval is passed on to the call.
-				return context.WithValue(ctx, approval.ReviewedActionKey{}, ""), ctx.Err()
+			if name == StartSessionToolName && asksUser(ctx, args) {
+				// No review approval is passed on to the call, and the call must ask
+				// even if a slot frees up before it takes the lock.
+				ctx = context.WithValue(ctx, approval.ReviewedActionKey{}, "")
+				return context.WithValue(ctx, startSessionMustAskKey{}, true), ctx.Err()
 			}
 			return before(ctx, name, args)
 		},
@@ -131,6 +135,49 @@ func withoutStartSessionReview(hooks tools.ReviewHooks) tools.ReviewHooks {
 			return after(ctx, name, args, result)
 		},
 	}
+}
+
+type startSessionMustAskKey struct{}
+
+func startSessionMustAsk(ctx context.Context) bool {
+	must, _ := ctx.Value(startSessionMustAskKey{}).(bool)
+	return must
+}
+
+// startSessionAsksUser reports whether a StartSession call with raw arguments
+// would ask the user rather than open a child at once. Calls that cannot open
+// a child at all (bad arguments, a missing session) count as asking: they have
+// no effect to review.
+func (s *Server) startSessionAsksUser(ctx context.Context, rt *runtimeSession, options protocol.RunOptions, raw json.RawMessage) bool {
+	args, err := parseStartSessionArgs(raw)
+	if err != nil {
+		return true
+	}
+	meta, err := s.store.Meta(rt.id)
+	if err != nil {
+		return true
+	}
+	if startSessionInitiation(ctx, meta, args) != startSessionInstructed {
+		return true
+	}
+	return s.runningChildSessions(rt.id) >= childSessionLimit(options)
+}
+
+// startSessionInitiation is the initiation a call starts from: runs nobody is
+// watching and sessions a model opened never start a child on the model's
+// word alone.
+func startSessionInitiation(ctx context.Context, meta session.Meta, args startSessionArgs) string {
+	if isUnattendedRun(ctx) || runtimePromptRun(ctx) || meta.Origin == session.OriginModel || startSessionMustAsk(ctx) {
+		return startSessionSuggested
+	}
+	return args.Initiation
+}
+
+func childSessionLimit(options protocol.RunOptions) int {
+	if options.ChildSessionLimit <= 0 {
+		return defaultChildSessionLimit
+	}
+	return options.ChildSessionLimit
 }
 
 type startSessionArgs struct {
@@ -210,16 +257,8 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 	if rule := s.startSessionRule(ctx, rt, options); rule.Effect == permissions.Deny {
 		return "", errors.New("denied by permission rule " + rule.Rule)
 	}
-	limit := options.ChildSessionLimit
-	if limit <= 0 {
-		limit = defaultChildSessionLimit
-	}
-	initiation := args.Initiation
-	// Runs nobody is watching and sessions a model opened never start a child
-	// on the model's word alone.
-	if isUnattendedRun(ctx) || runtimePromptRun(ctx) || meta.Origin == session.OriginModel {
-		initiation = startSessionSuggested
-	}
+	limit := childSessionLimit(options)
+	initiation := startSessionInitiation(ctx, meta, args)
 	if initiation == startSessionInstructed {
 		// Count, create and start under one lock so parallel calls cannot all
 		// pass the limit.
@@ -314,6 +353,10 @@ func (s *Server) createAndStartChild(ctx context.Context, rt *runtimeSession, ru
 	}
 	model := protocol.ModelRef{Provider: rt.agent.Provider, Model: rt.agent.ModelName}
 	rt.mu.Unlock()
+	// A child created now could not start its run and might outlive Close.
+	if s.shuttingDown.Load() {
+		return "", errors.New("the backend is closing; no child session was opened")
+	}
 	childOptions := childRunOptions(options)
 	// childOptions is already persistable, ReadConversation policy included.
 	encoded, err := json.Marshal(childOptions)
@@ -321,8 +364,18 @@ func (s *Server) createAndStartChild(ctx context.Context, rt *runtimeSession, ru
 		return "", err
 	}
 	toolCallID := tools.ToolCallID(ctx)
+	var starting []string
+	defer func() {
+		// Started (active or already settled) or discarded by now.
+		for _, id := range starting {
+			s.startingChildren.Delete(id)
+		}
+	}()
 	childID, err := s.store.CreateChildWith(rt.id, session.OriginModel, "", model.Model, model.Provider, func(meta *session.Meta) {
 		meta.Title = args.Title
+		// Marked before the session is written, so no reader sees it unmarked.
+		starting = append(starting, meta.ID)
+		s.startingChildren.Store(meta.ID, true)
 		meta.Delegation = &session.Delegation{Brief: args.Brief, Reason: args.Reason, Initiation: initiation, ParentRunID: runID, ParentToolCall: toolCallID, ClientRequestID: delegatedRequestID(meta.ID), State: session.DelegationRunning}
 		meta.LastRun = &session.LastRunOptions{Options: encoded, Model: model.Model, Provider: model.Provider, HookPolicy: in.HookPolicy, HookScopeID: in.HookScopeID}
 	})
@@ -377,16 +430,21 @@ func (s *Server) startDelegatedRun(childID, brief string, model protocol.ModelRe
 }
 
 // discardChildSession deletes a child session whose run did not start, the
-// same way DELETE /v1/sessions/{id} does.
+// same way DELETE /v1/sessions/{id} does. When that handler cannot (the
+// backend is closing and loads no runtime) the transcript is deleted directly,
+// so no child is left with a delegation that never ran.
 func (s *Server) discardChildSession(id string) {
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodDelete, "/v1/sessions/"+id, nil)
-	if err != nil {
-		return
-	}
-	w := &discardResponse{header: http.Header{}}
-	s.deleteSession(w, req, id)
-	if w.status >= http.StatusBadRequest {
+	if err == nil {
+		w := &discardResponse{header: http.Header{}}
+		s.deleteSession(w, req, id)
+		if w.status < http.StatusBadRequest {
+			return
+		}
 		log.Printf("backend: discard child session %s: status %d", id, w.status)
+	}
+	if err := s.store.Delete(id); err != nil && !errors.Is(err, session.ErrNotFound) {
+		log.Printf("backend: delete child session %s: %v", id, err)
 	}
 }
 
@@ -412,11 +470,13 @@ func (w *discardResponse) WriteHeader(status int) {
 // childRunOptions derives the delegated run's options from the parent run's
 // normalized options. Permissions are capped: the child asks before acting,
 // and a parent that denies approvals gives a child that denies them too.
-// The parent's ReadConversation policy stays: a child always has the tool.
+// auto_review stays, with its review settings: as normal it would let the
+// sandbox run commands the parent's reviewer sees. The parent's
+// ReadConversation policy stays: a child always has the tool.
 func childRunOptions(parent protocol.RunOptions) protocol.RunOptions {
 	out := parent
 	switch parent.PermissionMode {
-	case permissions.AutoEdit, permissions.FullAccess, permissions.Always, permissions.AutoReview, permissions.Plan:
+	case permissions.AutoEdit, permissions.FullAccess, permissions.Always, permissions.Plan:
 		out.PermissionMode = permissions.Normal
 	}
 	out.ApprovalPolicy = "ask"
@@ -430,24 +490,18 @@ func childRunOptions(parent protocol.RunOptions) protocol.RunOptions {
 		sandbox := *parent.Sandbox
 		out.Sandbox = &sandbox
 	}
-	return withoutMessageOptions(out, true)
+	return persistableRunOptions(out)
 }
 
 // persistableRunOptions drops what belongs to one message only: client tools
-// (and policies naming them) and referenced conversations (and a
-// ReadConversation policy that only they made valid).
+// (and policies naming them) and referenced conversations. A ReadConversation
+// selection stays: once client tools are gone it can only name the backend
+// tool, and the session may be (or later become) a family session, where the
+// tool exists without references. Whoever starts a run from these options must
+// drop the selection when that run will not have the tool.
 func persistableRunOptions(options protocol.RunOptions) protocol.RunOptions {
-	return withoutMessageOptions(options, false)
-}
-
-// withoutMessageOptions is persistableRunOptions; keepReadConversation keeps
-// a ReadConversation selection for a run that has the tool without references.
-func withoutMessageOptions(options protocol.RunOptions, keepReadConversation bool) protocol.RunOptions {
 	out := options
 	selection := options.Tools
-	if !keepReadConversation {
-		selection = withoutReadConversationPolicy(&options)
-	}
 	if selection != nil {
 		copied := &protocol.ToolSelection{Policies: map[string]string{}, Enabled: slices.Clone(selection.Enabled), Disabled: slices.Clone(selection.Disabled)}
 		for name, policy := range selection.Policies {
@@ -557,7 +611,63 @@ func (s *Server) withRunState(out protocol.SessionSummary, external *session.Ext
 	if out.ExternalRun == nil {
 		out.ActiveRun = s.loadedActiveRun(out.ID)
 	}
+	return s.withDelegationState(out)
+}
+
+// withDelegationState reports a stored running delegation as interrupted when
+// no run serves it: none here, none in another process, and the child is not
+// between creation and the start of its run. out's run fields must be set.
+func (s *Server) withDelegationState(out protocol.SessionSummary) protocol.SessionSummary {
+	if out.Delegation == nil || out.Delegation.State != session.DelegationRunning || out.ActiveRun != nil || out.ExternalRun != nil {
+		return out
+	}
+	if _, starting := s.startingChildren.Load(out.ID); starting {
+		return out
+	}
+	delegation := *out.Delegation
+	delegation.State = session.DelegationInterrupted
+	out.Delegation = &delegation
 	return out
+}
+
+// settleStaleDelegations runs interruptStaleDelegations once. It is called
+// where clients first read summaries, which build the store's summary index
+// anyway, so start-up does not build it earlier.
+func (s *Server) settleStaleDelegations() {
+	s.staleDelegations.Do(s.interruptStaleDelegations)
+}
+
+// interruptStaleDelegations rewrites the running delegations a previous
+// process left behind as interrupted, through the store so session-change
+// readers see it.
+func (s *Server) interruptStaleDelegations() {
+	if s.store == nil {
+		return
+	}
+	metas, err := s.store.RunningDelegations()
+	if err != nil {
+		log.Printf("backend: list running delegations: %v", err)
+		return
+	}
+	for _, meta := range metas {
+		if s.shuttingDown.Load() {
+			return
+		}
+		// Checked in this order: a child leaves startingChildren only once its
+		// run is active or its delegation settled.
+		if _, starting := s.startingChildren.Load(meta.ID); starting {
+			continue
+		}
+		if s.loadedActiveRun(meta.ID) != nil {
+			continue
+		}
+		if _, busy := s.store.ExternalRun(meta.ID); busy {
+			continue
+		}
+		if _, err := s.store.InterruptDelegation(meta.ID, meta.Delegation.ClientRequestID); err != nil && !errors.Is(err, session.ErrNotFound) && !errors.Is(err, session.ErrClosed) {
+			log.Printf("backend: interrupt delegation of %s: %v", meta.ID, err)
+		}
+	}
 }
 
 // noteRunStateChanged tells session-change readers that the session's
