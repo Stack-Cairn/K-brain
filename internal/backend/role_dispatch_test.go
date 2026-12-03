@@ -297,7 +297,8 @@ func (f *dispatchFixture) directStart(t *testing.T, ctx context.Context, id, cal
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tool := range f.backend.withStartSessionToolIn(ctx, nil, rt, "run-direct", protocol.PromptRequest{}, options) {
+	extra, _ := f.backend.withStartSessionToolIn(ctx, nil, rt, "run-direct", protocol.PromptRequest{}, options)
+	for _, tool := range extra {
 		if tool.Def.Function.Name == StartSessionToolName {
 			return tool.Run(tools.WithToolCallID(ctx, callID), json.RawMessage(args))
 		}
@@ -406,6 +407,9 @@ func TestRoleDispatchRoster(t *testing.T) {
 	first := model.requestsOf("please work")
 	if len(first) == 0 || strings.Contains(first[0].startDescription, "Roles you can assign") || strings.Contains(first[0].startSchema, `"role"`) || first[0].startDescription != startSessionDescription {
 		t.Fatalf("roster without roles: %+v", first)
+	}
+	if strings.Contains(first[0].system, roleDispatchNote) {
+		t.Fatal("role dispatch instructions advertised a roster on a role-less StartSession tool")
 	}
 
 	f.addRoles(t)
@@ -551,6 +555,99 @@ func TestReferencedRolesNormalization(t *testing.T) {
 			t.Fatalf("options %d left named %v", i, named)
 		}
 		f.setNamed(t, parent.ID, "beta")
+	}
+}
+
+func TestRoleDispatchWithoutMentionExplainsToolChoice(t *testing.T) {
+	model := newDispatchModel()
+	f := newDispatchFixture(t, model)
+	f.addRoles(t)
+	parent := createTestSession(t, f.base)
+	const prompt = "这些全部交给Agent去做，你可以找内置的几个职位的Agent去做。"
+	accepted := f.start(t, parent.ID, "choose-roles", prompt, dispatchOptions())
+	waitForRunTerminal(t, f.base, parent.ID, accepted.RunID)
+	requests := model.requestsOf(prompt)
+	if len(requests) != 1 {
+		t.Fatalf("model requests after assignment = %d, want 1", len(requests))
+	}
+	first := requests[0]
+	if !strings.Contains(first.system, roleDispatchNote) || !strings.Contains(first.startDescription, "Beta Builder") || !slices.Contains(first.tools, StartSessionToolName) {
+		t.Fatal("role selection requires both routing instructions and the roster tool")
+	}
+	if slices.Contains(first.tools, "subagent") {
+		t.Fatal("role assignment offered a private subagent")
+	}
+	if strings.Contains(first.startDescription, "[named by the user:") || len(f.namedRoles(t, parent.ID)) != 0 {
+		t.Fatal("choosing roles from plain text must not grant direct assignment")
+	}
+	accepted = f.start(t, parent.ID, "ordinary-worker", "请用普通子代理检查职位配置", dispatchOptions())
+	waitForRunTerminal(t, f.base, parent.ID, accepted.RunID)
+	requests = model.requestsOf(prompt)
+	if len(requests) != 2 {
+		t.Fatalf("model requests after next turn = %d, want 2", len(requests))
+	}
+	if !slices.Contains(requests[1].tools, "subagent") {
+		t.Fatal("the next turn cannot use an ordinary subagent to inspect role configuration")
+	}
+}
+
+func TestRoleDispatchPrivateWorkerChoice(t *testing.T) {
+	for _, tc := range []struct {
+		name, prompt string
+		private      bool
+	}{
+		{"quoted example", `Use a private subagent to explain the phrase "choose a role".`, true},
+		{"explicit refusal", "不要开子会话。请用普通子代理检查配置。", true},
+		{"separate tasks", "Choose a role for the documentation. Use a private subagent to review the tests separately.", true},
+		{"negated task result", "Choose a role for the documentation. Use a private subagent to verify that the build does not fail.", true},
+		{"negated separate action", "Choose a role for the docs. Do not edit the tests yourself but use a private subagent to review them.", true},
+		{"bilingual assignment", "请挑一个合适的 built-in role 来整理文档。", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := newDispatchModel()
+			f := newDispatchFixture(t, model)
+			f.addRoles(t)
+			parent := createTestSession(t, f.base)
+			accepted := f.start(t, parent.ID, "route", tc.prompt, dispatchOptions())
+			waitForRunTerminal(t, f.base, parent.ID, accepted.RunID)
+			requests := model.requestsOf(tc.prompt)
+			if len(requests) != 1 {
+				t.Fatalf("model requests = %d, want 1", len(requests))
+			}
+			if !slices.Contains(requests[0].tools, StartSessionToolName) {
+				t.Fatalf("prompt %q lost the enabled StartSession tool", tc.prompt)
+			}
+			if got := slices.Contains(requests[0].tools, "subagent"); got != tc.private {
+				t.Fatalf("prompt %q offered tools %v, want subagent available = %t", tc.prompt, requests[0].tools, tc.private)
+			}
+		})
+	}
+}
+
+func TestRoleDispatchClientToolWithStartSessionName(t *testing.T) {
+	model := newDispatchModel()
+	f := newDispatchFixture(t, model)
+	f.addRoles(t)
+	parent := createTestSession(t, f.base)
+	const prompt = "Choose a role for the documentation."
+	const description = "Open a local timer in the client."
+	options := &protocol.RunOptions{
+		AgentRoles: true,
+		ClientTools: []protocol.ClientTool{{
+			Name: StartSessionToolName, Description: description, Parameters: json.RawMessage(`{"type":"object"}`),
+		}},
+	}
+	accepted := f.start(t, parent.ID, "client-tool", prompt, options)
+	waitForRunTerminal(t, f.base, parent.ID, accepted.RunID)
+	requests := model.requestsOf(prompt)
+	if len(requests) != 1 {
+		t.Fatalf("model requests = %d, want 1", len(requests))
+	}
+	if requests[0].startDescription != description {
+		t.Fatalf("client tool description = %q", requests[0].startDescription)
+	}
+	if strings.Contains(requests[0].system, roleDispatchNote) {
+		t.Fatal("role dispatch instructions directed the model to a client tool")
 	}
 }
 
@@ -1151,7 +1248,7 @@ func TestRoleDispatchPrecedence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			extra := f.backend.withStartSessionToolIn(context.Background(), nil, rt, "run", protocol.PromptRequest{}, tc.options)
+			extra, _ := f.backend.withStartSessionToolIn(context.Background(), nil, rt, "run", protocol.PromptRequest{}, tc.options)
 			f.backend.releaseRuntime(rt)
 			if offersTool(extra, StartSessionToolName) {
 				t.Fatalf("%s offers StartSession", tc.name)
@@ -1165,7 +1262,8 @@ func TestRoleDispatchPrecedence(t *testing.T) {
 		defer f.backend.releaseRuntime(rt)
 		options := protocol.RunOptions{ChildSessions: true, Mode: "agent", Tools: &protocol.ToolSelection{Policies: map[string]string{StartSessionToolName: "deny"}}}
 		rt.mu.Lock()
-		restore := applyRunOptionsWith(rt.agent, options, f.backend.withStartSessionToolIn(context.Background(), nil, rt, "run", protocol.PromptRequest{}, options))
+		extra, _ := f.backend.withStartSessionToolIn(context.Background(), nil, rt, "run", protocol.PromptRequest{}, options)
+		restore := applyRunOptionsWith(rt.agent, options, extra)
 		offered := offersTool(rt.agent.RunTools, StartSessionToolName)
 		restore()
 		rt.mu.Unlock()

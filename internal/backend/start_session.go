@@ -36,8 +36,8 @@ const (
 	// when the user wants the task done in the current conversation.
 	startSessionDoHere = "do_here"
 
-	startSessionDoHereText   = "The user wants this handled in the current conversation instead of a child session. Do the task yourself now."
-	startSessionDeclinedText = "The user declined this child session. Skip this task unless they ask again."
+	startSessionDoHereText   = "The user wants this handled in the current conversation instead of a child session. Do the task yourself here, without delegating it to another session or subagent."
+	startSessionDeclinedText = "The user declined this child session. Skip this task, including delegation to another session or subagent, unless the user asks again."
 )
 
 const startSessionDescription = `Open a child session: a separate conversation under this one that works on a task by itself, with the same workspace, tools and model.
@@ -86,22 +86,24 @@ func isDelegatedRun(ctx context.Context) bool {
 // neither a subagent session nor already at the deepest level that may open
 // children. It runs under rt.mu.
 func (s *Server) withStartSessionTool(extra []tools.Tool, rt *runtimeSession, runID string, in protocol.PromptRequest, options protocol.RunOptions) []tools.Tool {
-	return s.withStartSessionToolIn(context.Background(), extra, rt, runID, in, options)
+	extra, _ = s.withStartSessionToolIn(context.Background(), extra, rt, runID, in, options)
+	return extra
 }
 
 // withStartSessionToolIn is withStartSessionTool for the run ctx. The tool's
 // description lists the enabled roles, read now, marking the session's named
-// roles when this run may use them.
-func (s *Server) withStartSessionToolIn(ctx context.Context, extra []tools.Tool, rt *runtimeSession, runID string, in protocol.PromptRequest, options protocol.RunOptions) []tools.Tool {
+// roles when this run may use them. The boolean reports whether the backend
+// tool has a role roster.
+func (s *Server) withStartSessionToolIn(ctx context.Context, extra []tools.Tool, rt *runtimeSession, runID string, in protocol.PromptRequest, options protocol.RunOptions) ([]tools.Tool, bool) {
 	if s.store == nil || !options.ChildSessions || options.Mode != "agent" || options.PlanModeEnabled || options.ReadOnlyRole {
-		return extra
+		return extra, false
 	}
 	meta, err := s.store.Meta(rt.id)
 	if err != nil || meta.TaskID != "" {
-		return extra
+		return extra, false
 	}
 	if depth, err := s.store.Depth(rt.id); err != nil || depth >= session.MaxChildDepth-1 {
-		return extra
+		return extra, false
 	}
 	// Roles only for clients that show them on the card (options.agent_roles).
 	var roles []resources.Role
@@ -125,7 +127,7 @@ func (s *Server) withStartSessionToolIn(ctx context.Context, extra []tools.Tool,
 		}
 		return s.startChildSession(ctx, rt, runID, in, options, args)
 	}
-	return append(extra, tool)
+	return append(extra, tool), len(roles) > 0
 }
 
 // withoutStartSessionReview exempts from the AI action review only the

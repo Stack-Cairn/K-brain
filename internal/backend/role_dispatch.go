@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -256,6 +257,51 @@ func roleRoster(roles []resources.Role, named []string) string {
 	b.WriteString(`A role the user did not name is your own choice: use initiation "suggested", and the user is asked first.`)
 	return b.String()
 }
+
+// Narrow the tool list only for a role-only assignment. A mixed request can
+// need both tools. Only a structured mention authorizes direct assignment.
+var (
+	roleAssignment = regexp.MustCompile(
+		`(?:交给|交給|交办给|交辦給|找|挑|选|選|安排|委派|派给|分派给|调用|調用|使用|让|讓|请|請|开|開)(?:\s|一个|一個|几个|幾個|一些|合适|合適|内置|內置|预设|預設|启用|啟用|的|新)*(?:职位|職位|岗位|崗位|子会话|子會話|(?i:built[- ]in roles?\b))|` +
+			`(?i:\b(?:assign to|delegate to|hand off to|pick|choose|ask|use|open|start)\s+(?:(?:a|an|the|some|suitable|available|enabled|built[- ]in|new|few|several)\s+)*(?:roles?|positions?|child sessions?)\b)`,
+	)
+	privateWorker   = regexp.MustCompile(`(?i:\b(?:sub[- ]?agents?|private workers?)\b)|子代理|子智能体|子智能體`)
+	quotedExample   = regexp.MustCompile("(?s:```.*?```|`[^`]*`)|\"[^\"\n]*\"|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』")
+	clauseBreak     = regexp.MustCompile(`[。！？；，.!?;,\n]+`)
+	negativeRequest = regexp.MustCompile(`(?i:\b(?:not|never|avoid|skip|don[’']t)\b)|不要|不用|不必|无需|無需|禁止|別|别`)
+)
+
+func requestsRoleDispatch(in protocol.PromptRequest, refs []protocol.ReferencedRole) bool {
+	role := len(refs) > 0
+	inspect := func(text string) bool {
+		for _, clause := range clauseBreak.Split(quotedExample.ReplaceAllString(text, " "), -1) {
+			// An explicit private-worker reference makes this ambiguous. Keep
+			// both tools available and let the model handle each assignment.
+			if privateWorker.MatchString(clause) {
+				return true
+			}
+			if assignment := roleAssignment.FindStringIndex(clause); assignment != nil && !negativeRequest.MatchString(clause[:assignment[0]]) {
+				role = true
+			}
+		}
+		return false
+	}
+	if inspect(in.Prompt) {
+		return false
+	}
+	for _, block := range in.Content {
+		if block.Type == protocol.ContentText && inspect(block.Text) {
+			return false
+		}
+	}
+	return role
+}
+
+const roleDispatchNote = `
+
+## Delegating work to roles
+When the user asks a built-in role, position, or role-based agent to do work, open a visible child conversation with StartSession for each assigned role. This includes requests to choose suitable roles yourself, even without an @mention. Use the role ID from the StartSession roster. For a role you choose, use initiation "suggested" and give the reason for asking. Only a role marked as named can use its one-time direct assignment.
+A subagent is a private worker without a roster role. Use it for ordinary subagent work, including when the user explicitly asks for a private subagent. Never substitute it for a role assignment. If the role is unavailable, explain that to the user. After a declined assignment, honor Skip or Do it here for that task.`
 
 // namedRolesNote tells the model which roles this message named. Names come
 // from the role table, not the client.

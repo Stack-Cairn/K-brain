@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1608,8 +1609,14 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 		clientDefs = nil
 	}
 	rt.mu.Lock()
-	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withStartSessionToolIn(ctx, s.withSessionReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, clientDefs), rt.agent.WorkingDir, options), rt.id, options), rt, runID, in, options))
-	hasStartSession := offersTool(rt.agent.RunTools, StartSessionToolName)
+	extra := s.withSSHManagerTool(s.clientTools(rt, clientDefs), rt.agent.WorkingDir, options)
+	extra = s.withSessionReadConversationTool(extra, rt.id, options)
+	extra, hasRoster := s.withStartSessionToolIn(ctx, extra, rt, runID, in, options)
+	restoreRunOptions := applyRunOptionsWith(rt.agent, options, extra)
+	if options.AgentRoles && userRun(ctx) && requestsRoleDispatch(in, options.ReferencedRoles) {
+		rt.agent.RunTools = slices.DeleteFunc(rt.agent.RunTools, func(t tools.Tool) bool { return t.Def.Function.Name == "subagent" })
+	}
+	canAssignRole := hasRoster && offersTool(rt.agent.RunTools, StartSessionToolName)
 	rt.mu.Unlock()
 	defer func() {
 		rt.mu.Lock()
@@ -1981,7 +1988,11 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 		ctx = agent.WithPromptAddition(ctx, roleNote(role))
 	}
 	// Roles the user named in this message, for runs that can open them.
-	if hasStartSession {
+	if options.AgentRoles && !canAssignRole {
+		ctx = agent.WithPromptAddition(ctx, "\n\nRole assignment is unavailable in this run. If asked to delegate to a role, explain the limitation. A private subagent cannot fulfill that request.")
+	}
+	if canAssignRole {
+		ctx = agent.WithPromptAddition(ctx, roleDispatchNote)
 		if note := s.namedRolesNote(options.ReferencedRoles); note != "" {
 			ctx = agent.WithPromptAddition(ctx, note)
 		}
