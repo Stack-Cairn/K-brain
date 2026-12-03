@@ -352,7 +352,7 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 		rt.childStart.Unlock()
 		initiation = startSessionSuggested
 	}
-	allowed, text, err := s.askStartSession(ctx, rt, runID, options, args, roleView(asked.snapshot))
+	allowed, text, err := s.askStartSession(ctx, rt, runID, projectRootFor(options, meta.CWD), options, args, roleView(asked.snapshot))
 	if err != nil {
 		// Not answered (stopped, unattended, not published): the role stays named.
 		return text, err
@@ -418,7 +418,7 @@ const errPublishPermissionPrefix = "publish permission request: "
 // go through the run's permission gate: permission modes, tool policies and
 // remembered allow rules would answer for the user, and this always needs a
 // person. The caller has already applied deny rules.
-func (s *Server) askStartSession(ctx context.Context, rt *runtimeSession, runID string, options protocol.RunOptions, args startSessionArgs, role *protocol.SessionRole) (bool, string, error) {
+func (s *Server) askStartSession(ctx context.Context, rt *runtimeSession, runID, root string, options protocol.RunOptions, args startSessionArgs, role *protocol.SessionRole) (bool, string, error) {
 	if options.Mode == "chat" || options.ApprovalPolicy == "deny" {
 		return false, "", errors.New("this run may not ask the user to open a child session; do the task here or skip it")
 	}
@@ -433,7 +433,7 @@ func (s *Server) askStartSession(ctx context.Context, rt *runtimeSession, runID 
 	}
 	req := tools.GateRequest{Tool: StartSessionToolName, Description: "Open a child session: " + args.Title}
 	detail := &protocol.PermissionDetail{Kind: "start_session", Title: args.Title, Brief: args.Brief, Reason: args.Reason, Role: role}
-	decision, reason := s.waitPermission(rt, runID, req, false, ctx, permissionPrompt{options: startSessionPermissionOptions, detail: detail})
+	decision, reason := s.waitPermission(rt, runID, req, false, ctx, permissionPrompt{root: root, options: startSessionPermissionOptions, detail: detail})
 	if err := ctx.Err(); err != nil {
 		return false, "", err
 	}
@@ -605,21 +605,9 @@ func (w *discardResponse) WriteHeader(status int) {
 }
 
 // childRunOptions derives the delegated run's options from the parent run's
-// normalized options. Permissions are capped: the child asks before acting,
-// and a parent that denies approvals gives a child that denies them too.
-// auto_review stays, with its review settings: as normal it would let the
-// sandbox run commands the parent's reviewer sees. The parent's
-// ReadConversation policy stays: a child always has the tool.
+// normalized options, including the permission mode, reviewer and approval policy.
 func childRunOptions(parent protocol.RunOptions) protocol.RunOptions {
 	out := parent
-	switch parent.PermissionMode {
-	case permissions.AutoEdit, permissions.FullAccess, permissions.Always, permissions.Plan:
-		out.PermissionMode = permissions.Normal
-	}
-	out.ApprovalPolicy = "ask"
-	if parent.ApprovalPolicy == "deny" {
-		out.ApprovalPolicy = "deny"
-	}
 	out.PlanModeEnabled = false
 	// Roles in a child come from its own user's runs, not the parent's client.
 	out.AgentRoles = false

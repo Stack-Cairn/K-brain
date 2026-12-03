@@ -848,13 +848,13 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 `StartSession` 的参数：`title`（必填）、`brief`（必填，完整的任务说明，最多 20000 个字符）、`initiation`（`"instructed"` 用户在消息里要求开子会话；`"suggested"` 模型自己判断）、`reason`（`suggested` 时必填，一句话）。标题和理由里的换行等控制字符折成空格，Unicode 双向控制字符（U+202A–U+202E、U+2066–U+2069）去掉，标题最多 240 个字符，理由最多 1000 个字符。
 
 - 下面任一条成立时，`instructed` 按 `suggested` 处理：本次运行是无人值守、目标续跑轮次或唤醒运行；当前会话的 `origin` 是 `"model"`；运行中的子会话数已达阈值。带 `role` 的调用另有规则，见下文“职位调度”（`capabilities.agent_roles`）。
-- 运行的 `approval_policy` 为 `"deny"`，或记住的 deny 规则命中 `StartSession` 时，两种 `initiation` 都不开子会话、不询问，工具返回错误。记住的 allow、ask 规则不起作用。
+- 运行的 `approval_policy` 为 `"deny"`，或记住的 deny 规则命中 `StartSession` 时，两种 `initiation` 都不开子会话、不询问，工具返回错误。记住的 allow 规则不能直接批准开启子会话。
 - `suggested` 一律询问用户，不看权限模式、工具策略和记住的 allow 规则：发 `permission.requested`，`tool` 为 `StartSession`，`description` 为 `Open a child session: <title>`，带 `detail: {kind: "start_session", title, brief, reason}`，`options` 固定三项：`allow_once`（kind `allow_once`，开启）、`do_here`（kind `reject_once`，在本会话做）、`reject`（kind `reject_once`，不做）。客户端回答“在本会话做”时发 `decision: "reject"` 并带 `reason: "do_here"`；其它 `reject` 都算“不做”。没有 `suggestion`，不能“总是允许”。
 - `chat` 模式或 `approval_policy: "deny"` 下不询问，工具返回错误；无人值守运行同样返回错误（没有人能回答）。
 - `permission_mode: "auto_review"` 下，会询问用户的 `StartSession` 调用（`suggested`，以及按 `suggested` 处理的 `instructed`）不经 AI 复审，只弹上面这张卡；直接开子会话的 `instructed` 调用照常经 AI 复审，复审判定需人工确认时（包括本轮更早的工具输出未通过复审）先弹通用审批。`StartSession` 的结果不经输出复审，不会被替换。
 - 用户选“在本会话做”，工具返回 `The user wants this handled in the current conversation instead of a child session. Do the task yourself now.`；选“不做”返回 `The user declined this child session. Skip this task unless they ask again.`。两者都不建会话。
 - 开启后：建子会话（`origin: "model"`，工作目录、模型与供应商取父会话当前的），写入标题和交办记录，再启动子会话的第一轮，然后工具返回 JSON 文本 `{"session_id", "title", "status": "started", "client_request_id", "run_id"}`。`client_request_id` 固定为 `child-<session_id>-task`，客户端用它挂到这一轮。启动失败时删除刚建的子会话，工具返回错误。
-- 子会话的这一轮：提示词是 `brief`；运行选项从父会话这一轮规范化后的选项复制，`permission_mode` 为 `auto_edit`、`full_access`、`always`、`plan` 时改成 `normal`，`auto_review` 保留（连同 `review_scope`，子会话这一轮照样有 AI 复审；复审模型解析不出时按需人工确认处理），`approval_policy` 为 `ask`（父运行为 `deny` 时不会开出子会话），`plan_mode_enabled` 置假，`client_tools`、`referenced_conversations` 清空，`ReadConversation` 的工具策略保留（子会话总有这个工具），`child_sessions`、`child_session_limit`、沙箱、工作区根目录、MCP 服务器、工具策略、推理强度、搜索不变；`hook_policy`、`hook_scope_id` 沿用父运行的。这一轮与父运行脱钩：父运行结束或被停止，子会话照常运行；它不是无人值守运行，里面的审批等用户处理。降权只作用于这一轮；用户之后在子会话里发的消息按请求里带的权限模式运行。
+- 子会话的这一轮：提示词是 `brief`；运行选项从父会话这一轮规范化后的选项复制，沿用 `permission_mode`、`approval_policy` 和 `review_scope`。父运行使用 `auto_review` 时，子会话也使用 AI 复审，复审模型解析失败时按需人工确认。计划模式及 `approval_policy: "deny"` 的运行不能发起子会话。子会话的 `plan_mode_enabled` 置假，`client_tools`、`referenced_conversations` 清空，`ReadConversation` 的工具策略保留（子会话总有这个工具），`child_sessions`、`child_session_limit`、沙箱、工作区根目录、MCP 服务器、工具策略、推理强度、搜索不变；`hook_policy`、`hook_scope_id` 沿用父运行的。这一轮与父运行脱钩：父运行结束或被停止，子会话照常运行；它不是无人值守运行，里面的审批等用户处理。用户之后在子会话里发的消息按该次请求的权限模式运行。
 - 子会话第一条消息（`user.message.appended` 与历史）带 `origin: "delegated"`，不算用户发言（`authored` 为假）。这条消息在这一轮开始时就写入历史，所以子会话立即出现在会话列表里。
 - 这一轮结束时向父会话回报，父会话空闲时由后端启动续跑，见下文“子会话回报与父会话续跑”（`capabilities.child_reports`）；父会话也可以随时用 `ReadConversation` 读子会话。
 
@@ -981,7 +981,11 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 
 ### 记住的权限规则（`capabilities.permission_rules: 1`、`readonly_auto_allow: 1`）
 
-子会话继承祖先会话（沿 `parent_session_id` 向上最多 3 层，父会话已删除即停）的会话级 **deny** 规则，评估时实时读取，父会话之后新加的 deny 也对已有的子会话生效；allow、ask 规则不继承。
+后端在每次权限判定时沿 `parent_session_id` 向上读取最多三层会话规则，遇到已删除的父会话即停止。祖先新加或撤销的规则对已有后代的下一次判定生效。子会话的规则仅向其后代传播。
+
+同一条继承链上的工作目录和项目根目录均匹配时，后代可复用祖先在该项目根目录明确授予的 `allow`。目录比较沿用项目规则的绝对路径规范化，在 Windows 忽略大小写，在 POSIX 上保留大小写。切换工作区后需在新项目根目录重新授权。旧版会话规则没有记录授权根目录，其 `allow` 仍对原会话有效，重新授权后才可由该工作区的后代复用。
+
+祖先的 `deny` 跨目录继续生效，优先于匹配的 `allow`。显式工具策略 `ask` 仍按原有模式询问（`always` 模式例外），要求人工确认的复审照常执行。普通工具审批的 `allow_once` 只批准当前请求，不写入规则，也不批准同一会话或后代中其他待答请求。计算机操作沿用其单独标注的审批范围。
 
 规则写法参照 Claude Code：`Bash(npm test:*)` 前缀、`Bash(git status)` 精确、`Edit(src/**)` 项目内路径（Write/Edit 共用）、`mcp__srv__tool` 整个工具；规则引擎在 `internal/permissions`，TUI、ACP 与 HTTP 后端共用。复合命令每一段都要被规则或只读判定覆盖才放行；命令替换、子 shell、写文件重定向、包装命令等看不清的命令不受 allow 规则影响。
 
@@ -990,7 +994,7 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 判定顺序：计划模式 → `approval_policy: deny` → 工具策略 deny → deny 规则（任何模式都拒绝）→ 看不清又有 deny 规则的命令必须询问（任何模式）→ 工具策略 allow/ask → `always`/`full_access` → allow 规则或只读放行 → 权限模式。AI 审查判定需人工确认时照常询问；只有审查只判 medium、其余维度都是 low 时，命中的 allow 规则可以代替询问。规则文件读不出时按"必须询问"处理。
 
 - `permission.requested` 增加 `shell` 与 `suggestion:{rules,default_scope}`；有建议时 `options` 带 `allow_always`。删除类命令、Delete 工具与 computer use 不给建议。
-- `POST /v1/sessions/{id}/permissions/{pid}` 的 `decision.scope` 取 `session|project|user`，`allow_always` 把建议里的全部规则存进该作用域；**省略 scope 等于 session**（旧客户端把这个选项显示为"本会话允许"）。作用域无效或写入失败返回 400，审批继续等待。记住后，同会话中被新规则覆盖、且没有被审查送去人工的其他等待审批一并放行。
+- `POST /v1/sessions/{id}/permissions/{pid}` 的 `decision.scope` 取 `session|project|user`，`allow_always` 把建议里的全部规则存进该作用域；**省略 scope 等于 session**（旧客户端把这个选项显示为"本会话允许"）。作用域无效或写入失败返回 400，审批继续等待。记住会话规则后，后端重新检查该会话及其后代中已经等待的请求。规则覆盖且允许自动放行的请求恢复各自的工具调用，显式要求询问或经复审必须人工确认的请求继续等待。答复发送到原请求所属会话的审批端点。如果等待期间新增的 `deny` 已命中，提交 `allow_once` 或 `allow_always` 会结束该审批并返回 HTTP 403，响应包含 `version`、`error` 和 `errorCode: "permission_denied_by_rule"`。客户端可用该机器码区分规则拒绝与鉴权失败。`permission.resolved` 的 `decision` 为 `reject`，`reason` 与响应中的 `error` 相同，后端不会写入允许规则。
 - 因规则或只读判定直接放行时发 `permission.auto_resolved {tool_call_id,tool,command,source:"rule"|"read_only",rule,scope}`。
 - `GET /v1/permissions/rules?workspace=<项目根>&session_id=<id>` 返回这些作用域的规则；`POST /v1/permissions/rules {rule,effect:"allow"|"deny",scope,workspace?,session_id?}` 新增；`DELETE /v1/permissions/rules/{id}?scope=&workspace=&session_id=` 删除。
 - normal、auto_edit、auto_review 模式下，Read/Image/List/Glob/Grep 与只读命令（ls、cat、rg、git status/diff/log 等白名单）直接执行；cmd 会先在工作目录查找程序，cmd（以及 Windows 上未知的 shell）不做只读放行。显式的工具策略 ask 仍然询问。

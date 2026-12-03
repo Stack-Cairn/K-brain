@@ -87,6 +87,41 @@ func TestCorruptFileIsAnError(t *testing.T) {
 	}
 }
 
+func TestSessionGrantRootsUseProjectIdentity(t *testing.T) {
+	base := t.TempDir()
+	path := filepath.Join(base, "session-rules.json")
+	root := filepath.Join(base, "CaseSensitive")
+	variant := filepath.Join(base, "casesensitive")
+	grant := func(root string) StoredRule {
+		t.Helper()
+		rule, err := AddRule(path, "", StoredRule{Rule: "Edit", Effect: Allow, InheritRoots: []string{root}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rule
+	}
+	first := grant(root)
+	if got := first.InheritsIn(variant); got != (runtime.GOOS == "windows") {
+		t.Fatalf("case variant inherited = %v on %s", got, runtime.GOOS)
+	}
+	grant(root + string(filepath.Separator))
+	grant(variant)
+	set, err := LoadRuleSet(path, ScopeSession)
+	if err != nil || len(set.Rules) != 1 {
+		t.Fatalf("session rule set = %+v, %v", set, err)
+	}
+	want := 2
+	if runtime.GOOS == "windows" {
+		want = 1
+	}
+	if got := set.Rules[0]; got.ID != first.ID || len(got.InheritRoots) != want || !got.InheritsIn(root) || !got.InheritsIn(variant) {
+		t.Fatalf("reloaded grant = %+v, want %d roots", got, want)
+	}
+	if SameProjectRoot("relative", "relative") {
+		t.Fatal("relative directories cannot identify a project")
+	}
+}
+
 func TestProjectRulesPath(t *testing.T) {
 	t.Setenv("K_BRAIN_HOME", t.TempDir())
 	base := t.TempDir()
