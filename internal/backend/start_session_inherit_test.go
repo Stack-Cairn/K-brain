@@ -228,6 +228,9 @@ func TestChildPermissionRechecksAncestorRuleBeforeRegisteringWaiter(t *testing.T
 				t.Fatal(err)
 			}
 			defer backend.releaseRuntime(rt)
+			rt.mu.Lock()
+			rt.runID = "child-run"
+			rt.mu.Unlock()
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			req := tools.GateRequest{Context: tools.WithToolCallID(ctx, "child-write"), Tool: "Write", Command: "notes.txt"}
@@ -251,12 +254,12 @@ func TestChildPermissionRechecksAncestorRuleBeforeRegisteringWaiter(t *testing.T
 			}
 			auto := autoResolved(events)
 			if effect == "deny" {
-				if decision != tools.GateReject || reason != "denied by permission rule Write" || len(auto) != 0 {
+				if decision != tools.GateReject || reason != "denied by permission rule Edit" || len(auto) != 0 {
 					t.Fatalf("decision=%v reason=%q auto_resolved=%+v", decision, reason, auto)
 				}
 				return
 			}
-			want := protocol.PermissionAutoResolved{ToolCallID: "child-write", Tool: "Write", Command: "notes.txt", Source: "rule", Rule: "Write", Scope: "session"}
+			want := protocol.PermissionAutoResolved{ToolCallID: "child-write", Tool: "Write", Command: "notes.txt", Source: "rule", Rule: "Edit", Scope: "session"}
 			if decision != tools.GateAllowOnce || len(auto) != 1 || auto[0] != want {
 				t.Fatalf("decision=%v reason=%q auto_resolved=%+v, want one %+v", decision, reason, auto, want)
 			}
