@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -58,7 +59,7 @@ func (s *Server) ruleSets(sessionID, root string) ([]permissions.RuleSet, error)
 	}
 	add(permissions.LoadRuleSet(s.sessionRulesPath(sessionID), permissions.ScopeSession))
 	// Inherited deny rules found before a read error still count.
-	inherited, err := s.ancestorDenyRules(sessionID)
+	inherited, err := s.ancestorSessionRules(sessionID, root)
 	sets = append(sets, inherited)
 	if err != nil {
 		errs = append(errs, err)
@@ -74,13 +75,19 @@ func (s *Server) ruleSets(sessionID, root string) ([]permissions.RuleSet, error)
 	return sets, errors.Join(errs...)
 }
 
-// maxInheritedRuleDepth bounds the parent chain whose session deny rules apply.
-const maxInheritedRuleDepth = 3
+func sessionRuleRoot(meta session.Meta) (string, error) {
+	var options protocol.RunOptions
+	if meta.LastRun != nil {
+		if err := json.Unmarshal(meta.LastRun.Options, &options); err != nil {
+			return "", err
+		}
+	}
+	return projectRootFor(options, meta.CWD), nil
+}
 
-// ancestorDenyRules collects the session-scope deny rules of sessionID's parent
-// chain, read on every evaluation so a deny added to a parent later still
-// reaches its children. Allow and ask rules stay with their own session.
-func (s *Server) ancestorDenyRules(sessionID string) (permissions.RuleSet, error) {
+// Read ancestor rules on each evaluation so additions and revocations reach
+// existing descendants. One-time answers never enter these rule sets.
+func (s *Server) ancestorSessionRules(sessionID, root string) (permissions.RuleSet, error) {
 	out := permissions.RuleSet{Scope: permissions.ScopeSession}
 	if s.store == nil || !validID(sessionID) {
 		return out, nil
@@ -94,10 +101,14 @@ func (s *Server) ancestorDenyRules(sessionID string) (permissions.RuleSet, error
 		// Its parents are unknown, so their denies cannot be checked.
 		return out, err
 	}
+	if root == "" {
+		root = meta.CWD
+	}
+	inheritAllows := filepath.IsAbs(root) && filepath.IsAbs(meta.CWD)
 	seen := map[string]bool{sessionID: true}
 	var errs []error
 	parent := meta.ParentSessionID
-	for depth := 0; parent != "" && depth < maxInheritedRuleDepth && !seen[parent] && validID(parent); depth++ {
+	for depth := 0; parent != "" && depth < session.MaxChildDepth && !seen[parent] && validID(parent); depth++ {
 		seen[parent] = true
 		parentMeta, err := s.store.Meta(parent)
 		if errors.Is(err, session.ErrNotFound) {
@@ -111,8 +122,14 @@ func (s *Server) ancestorDenyRules(sessionID string) (permissions.RuleSet, error
 		if err != nil {
 			errs = append(errs, err)
 		}
+		// A child can be created in another directory. Relative grants must
+		// keep their original meaning across every link in the chain.
+		if inheritAllows {
+			parentRoot, err := sessionRuleRoot(parentMeta)
+			inheritAllows = err == nil && permissions.SameProjectRoot(parentMeta.CWD, meta.CWD) && permissions.SameProjectRoot(parentRoot, root)
+		}
 		for _, rule := range set.Rules {
-			if rule.Effect == permissions.Deny {
+			if rule.Effect == permissions.Deny || (inheritAllows && rule.InheritsIn(root)) {
 				out.Rules = append(out.Rules, rule)
 			}
 		}
@@ -223,11 +240,53 @@ func (s *Server) rememberSuggestion(rt *runtimeSession, waiter *permissionWaiter
 		projectRoot = waiter.root
 	}
 	for _, rule := range waiter.request.Suggestion.Rules {
-		if _, err := permissions.AddRule(path, projectRoot, permissions.StoredRule{Rule: rule, Effect: permissions.Allow, SourceSession: rt.id}); err != nil {
+		grant := permissions.StoredRule{Rule: rule, Effect: permissions.Allow, SourceSession: rt.id}
+		if permissions.Scope(scope) == permissions.ScopeSession && filepath.IsAbs(waiter.root) {
+			grant.InheritRoots = []string{filepath.Clean(waiter.root)}
+		}
+		if _, err := permissions.AddRule(path, projectRoot, grant); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// settleSessionPermissions rechecks the granting session and its loaded descendants.
+// An idle child may still connect an active grandchild to the granting session.
+func (s *Server) settleSessionPermissions(parentID string) {
+	s.mu.Lock()
+	var candidates []*runtimeSession
+	for _, rt := range s.sessions {
+		candidates = append(candidates, rt)
+	}
+	s.mu.Unlock()
+	for _, rt := range candidates {
+		rt.mu.Lock()
+		waiting := len(rt.permissions) > 0
+		rt.mu.Unlock()
+		if !waiting {
+			continue
+		}
+		if rt.id == parentID {
+			s.settleCoveredPermissions(rt)
+			continue
+		}
+		if s.store == nil {
+			continue
+		}
+		id := rt.id
+		for depth := 0; depth < session.MaxChildDepth; depth++ {
+			meta, err := s.store.Meta(id)
+			if err != nil || meta.ParentSessionID == "" {
+				break
+			}
+			if meta.ParentSessionID == parentID {
+				s.settleCoveredPermissions(rt)
+				break
+			}
+			id = meta.ParentSessionID
+		}
+	}
 }
 
 // settleCoveredPermissions releases the session's other waiting prompts that the
@@ -330,10 +389,29 @@ func (s *Server) permissionRules(w http.ResponseWriter, r *http.Request) {
 		if scope == permissions.ScopeProject {
 			projectRoot = filepath.Clean(strings.TrimSpace(in.Workspace))
 		}
-		stored, err := permissions.AddRule(path, projectRoot, permissions.StoredRule{Rule: in.Rule, Effect: permissions.Effect(in.Effect), SourceSession: in.SessionID})
+		rule := permissions.StoredRule{Rule: in.Rule, Effect: permissions.Effect(in.Effect), SourceSession: in.SessionID}
+		if scope == permissions.ScopeSession && rule.Effect == permissions.Allow && s.store != nil {
+			meta, err := s.store.Meta(in.SessionID)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			root, err := sessionRuleRoot(meta)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if root != "" {
+				rule.InheritRoots = []string{root}
+			}
+		}
+		stored, err := permissions.AddRule(path, projectRoot, rule)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if scope == permissions.ScopeSession && stored.Effect == permissions.Allow {
+			s.settleSessionPermissions(in.SessionID)
 		}
 		writeJSON(w, http.StatusCreated, protocol.PermissionRule{ID: stored.ID, Rule: stored.Rule, Effect: string(stored.Effect), Scope: string(scope), CreatedAt: stored.CreatedAt.UTC().Format(time.RFC3339), SourceSession: stored.SourceSession})
 	case strings.HasPrefix(rest, "/") && r.Method == http.MethodDelete:

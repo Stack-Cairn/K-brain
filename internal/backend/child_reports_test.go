@@ -753,7 +753,8 @@ func TestChildReportRunKeepsLastRunOptions(t *testing.T) {
 		options protocol.RunOptions
 	}{
 		{"approval deny", protocol.RunOptions{ApprovalPolicy: "deny", ChildSessions: true}},
-		{"full access", protocol.RunOptions{PermissionMode: "full_access", ChildSessions: true}},
+		{"full access", protocol.RunOptions{PermissionMode: "full_access", ApprovalPolicy: "auto", ChildSessions: true}},
+		{"review", protocol.RunOptions{PermissionMode: "auto_review", ReviewScope: "per_run", ChildSessions: true}},
 		{"normal ask", protocol.RunOptions{PermissionMode: "normal", ApprovalPolicy: "ask"}},
 		{"plan mode", protocol.RunOptions{PlanModeEnabled: true}},
 		{"tool policies", protocol.RunOptions{Tools: &protocol.ToolSelection{Policies: map[string]string{"ReadConversation": "deny", StartSessionToolName: "ask"}}}},

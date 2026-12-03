@@ -203,6 +203,7 @@ type runRecord struct {
 }
 
 type permissionWaiter struct {
+	ctx     context.Context
 	request protocol.PermissionRequest
 	result  chan tools.GateDecision
 	reason  chan string
@@ -1807,12 +1808,8 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 			}
 			return decision, reason
 		})
-		// A call the review gate already decided reaches this gate again from the tool
-		// itself; report the automatic decision once.
 		if decision == tools.GateAllowOnce && (reason == ruleAllowReason || reason == readOnlyAllowReason) {
-			if reviewed, _ := req.Context.Value(approval.ReviewedActionKey{}).(string); reviewed != req.Tool {
-				s.publishAutoResolved(rt, req, rules)
-			}
+			s.reportAutomaticPermission(rt, req, rules)
 		}
 		return decision, reason
 	}
@@ -2185,6 +2182,14 @@ func permissionPreview(p *tools.EditPreview) *protocol.PermissionPreview {
 	return &protocol.PermissionPreview{Path: p.Path, Diff: p.Diff, NewFile: p.NewFile, Truncated: p.Truncated}
 }
 
+// A reviewed call reaches the gate again from the tool itself. Only its first
+// gate invocation records the automatic permission decision.
+func (s *Server) reportAutomaticPermission(rt *runtimeSession, req tools.GateRequest, decision permissions.Decision) {
+	if reviewed, _ := req.Context.Value(approval.ReviewedActionKey{}).(string); reviewed != req.Tool {
+		s.publishAutoResolved(rt, req, decision)
+	}
+}
+
 // waitPermission asks the client; sessionGrant marks a prompt whose approval also
 // grants the session, labelling allow_once accordingly.
 // permissionPrompt carries what a prompt can remember: the suggested rules, the
@@ -2215,12 +2220,26 @@ func (s *Server) waitPermission(rt *runtimeSession, runID string, req tools.Gate
 	}
 	gateReq := req
 	gateReq.Context = nil
-	p := &permissionWaiter{request: protocol.PermissionRequest{PermissionID: id, Tool: req.Tool, Command: req.Command, Shell: req.Shell, Rule: req.Rule, Description: req.Description, Options: options, Suggestion: prompt.suggestion, Scope: scope, ToolCallID: tools.ToolCallID(ctx), Preview: permissionPreview(req.Preview), Detail: prompt.detail}, result: make(chan tools.GateDecision, 1), reason: make(chan string, 1), gate: gateReq, root: prompt.root, ruleSettleable: prompt.settleable && !sessionGrant}
+	p := &permissionWaiter{ctx: ctx, request: protocol.PermissionRequest{PermissionID: id, Tool: req.Tool, Command: req.Command, Shell: req.Shell, Rule: req.Rule, Description: req.Description, Options: options, Suggestion: prompt.suggestion, Scope: scope, ToolCallID: tools.ToolCallID(ctx), Preview: permissionPreview(req.Preview), Detail: prompt.detail}, result: make(chan tools.GateDecision, 1), reason: make(chan string, 1), gate: gateReq, root: prompt.root, ruleSettleable: prompt.settleable && !sessionGrant}
 	rt.mu.Lock()
 	_, _, rememberable := computerApprovalRule(req.Command)
 	if sessionGrant && rememberable && rt.computerAllowAll {
 		rt.mu.Unlock()
 		return tools.GateAllowOnce, "computer use allowed for this session"
+	}
+	// A grant may have been saved after the tool gate evaluated its rules.
+	// Check again under the registration lock shared with the settlement scan.
+	if p.ruleSettleable {
+		d := s.evaluateRules(rt.id, p.root, p.gate)
+		if d.Effect == permissions.Deny {
+			rt.mu.Unlock()
+			return tools.GateReject, "denied by permission rule " + d.Rule
+		}
+		if d.Effect == permissions.Allow && d.Source == permissions.SourceRule {
+			rt.mu.Unlock()
+			s.reportAutomaticPermission(rt, req, d)
+			return tools.GateAllowOnce, ruleAllowReason + " " + d.Rule
+		}
 	}
 	rt.permissions[id] = p
 	err := rt.publishEventLocked(runID, protocol.EventPermissionRequest, p.request)
@@ -2489,15 +2508,19 @@ func (s *Server) permission(w http.ResponseWriter, r *http.Request, id, pid stri
 		writeJSONError(w, http.StatusNotFound, "permission request not found")
 		return
 	}
+	if d != tools.GateReject {
+		// The user may answer after an administrator or ancestor has denied the tool.
+		if rule := s.evaluateRules(id, p.root, p.gate); rule.Effect == permissions.Deny {
+			reason := "denied by permission rule " + rule.Rule
+			p.reason <- reason
+			p.result <- tools.GateReject
+			writeJSON(w, http.StatusForbidden, map[string]any{"version": protocol.Version, "error": reason, "errorCode": "permission_denied_by_rule"})
+			return
+		}
+	}
 	remember := d == tools.GateAllowAlways && p.request.Suggestion != nil
 	if remember {
-		if err := s.rememberSuggestion(rt, p, in.Decision.Scope); err != nil {
-			// A refused scope or a failed write leaves the prompt waiting.
-			rt.mu.Lock()
-			if _, taken := rt.permissions[pid]; !taken {
-				rt.permissions[pid] = p
-			}
-			rt.mu.Unlock()
+		if err := s.rememberClaimedPermission(rt, p, in.Decision.Scope); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -2510,9 +2533,24 @@ func (s *Server) permission(w http.ResponseWriter, r *http.Request, id, pid stri
 	}
 	p.result <- d
 	if remember {
-		s.settleCoveredPermissions(rt)
+		s.settleSessionPermissions(rt.id)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// The HTTP handler owns this claim while storing its rules. Cancellation can
+// finish the waiter during the write, even though it is absent from the map.
+func (s *Server) rememberClaimedPermission(rt *runtimeSession, p *permissionWaiter, scope string) error {
+	err := s.rememberSuggestion(rt, p, scope)
+	if err != nil {
+		rt.mu.Lock()
+		id := p.request.PermissionID
+		if rt.permissions[id] == nil && p.ctx.Err() == nil {
+			rt.permissions[id] = p
+		}
+		rt.mu.Unlock()
+	}
+	return err
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {

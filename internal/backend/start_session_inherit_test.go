@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -152,42 +156,163 @@ func TestChildSessionInheritsParentSessionDenyRule(t *testing.T) {
 	req := tools.GateRequest{Tool: "bash", Command: "rm -rf build"}
 	parentDecision, parentReason := runToolGate(parentOptions, req, backend.evaluateRules(parent.ID, projectRootFor(parentOptions, parentMeta.CWD), req), neverAsk)
 	childDecision, childReason := runToolGate(childOptions, req, backend.evaluateRules(children[0].ID, root, req), neverAsk)
-	if parentDecision == tools.GateReject && childDecision != tools.GateReject {
-		t.Fatalf("parent refuses %q (%s); child %s decides %v without asking (%s)", req.Command, parentReason, children[0].ID, childDecision, childReason)
+	if parentDecision != tools.GateReject || childDecision != tools.GateReject ||
+		!strings.Contains(parentReason, "denied by permission rule") || !strings.Contains(childReason, "denied by permission rule") {
+		t.Fatalf("%q: parent %v (%s), child %v (%s); both must reject before asking", req.Command, parentDecision, parentReason, childDecision, childReason)
 	}
 }
 
-// A deny the parent adds after the child exists reaches the child (and its
-// child); the parent's session allow rules do not, and a child's rules stay
-// out of the parent.
-func TestChildSessionInheritsLaterParentDenyNotAllow(t *testing.T) {
+func TestChildSessionInheritsLiveAncestorRules(t *testing.T) {
 	backend, _, base := childSessionFixture(t, &scriptedClient{response: "ok"})
 	parent := createTestSession(t, base)
 	child := mustCreateChild(t, base, parent.ID)
 	grandchild := mustCreateChild(t, base, child.ID)
-	bash := tools.GateRequest{Tool: "bash", Command: "rm -rf build"}
+	sibling := mustCreateChild(t, base, parent.ID)
+	other := createTestSession(t, base)
+	status, moved, raw := createChildSession(t, base, protocol.CreateSessionRequest{ParentSessionID: parent.ID, CWD: t.TempDir()})
+	if status != http.StatusCreated {
+		t.Fatalf("create child in another cwd: %d %s", status, raw)
+	}
 	write := tools.GateRequest{Tool: "Write", Command: "notes.txt"}
-	for _, id := range []string{child.ID, grandchild.ID} {
-		if got := backend.evaluateRules(id, "", bash); got.Effect == permissions.Deny {
-			t.Fatalf("%s denied before any rule: %+v", id, got)
-		}
-	}
-	addSessionRule(t, base, parent.ID, "Bash", "deny")
+	bash := tools.GateRequest{Tool: "Bash", Command: "git --help"}
 	addSessionRule(t, base, parent.ID, "Write", "allow")
-	if got := backend.evaluateRules(parent.ID, "", write); got.Effect != permissions.Allow {
-		t.Fatalf("parent Write = %+v", got)
+	addSessionRule(t, base, parent.ID, "Bash", "deny")
+	for _, id := range []string{child.ID, grandchild.ID, sibling.ID} {
+		if got := backend.evaluateRules(id, "", write); got.Effect != permissions.Allow {
+			t.Fatalf("%s missed ancestor allow: %+v", id, got)
+		}
 	}
-	for _, id := range []string{child.ID, grandchild.ID} {
-		if got := backend.evaluateRules(id, "", bash); got.Effect != permissions.Deny {
-			t.Fatalf("%s Bash after parent deny = %+v", id, got)
+	for _, tc := range []struct{ id, root string }{{moved.ID, ""}, {child.ID, t.TempDir()}} {
+		if got := backend.evaluateRules(tc.id, tc.root, write); got.Effect == permissions.Allow {
+			t.Fatalf("%s inherited allow outside its workspace: %+v", tc.id, got)
 		}
-		if got := backend.evaluateRules(id, "", write); got.Effect == permissions.Allow {
-			t.Fatalf("%s inherited the parent's allow: %+v", id, got)
+		if got := backend.evaluateRules(tc.id, tc.root, bash); got.Effect != permissions.Deny {
+			t.Fatalf("%s lost ancestor deny across workspaces: %+v", tc.id, got)
 		}
+	}
+	if got := backend.evaluateRules(other.ID, "", write); got.Effect == permissions.Allow {
+		t.Fatalf("unrelated session inherited allow: %+v", got)
 	}
 	addSessionRule(t, base, child.ID, "Write", "deny")
-	if got := backend.evaluateRules(parent.ID, "", write); got.Effect != permissions.Allow {
-		t.Fatalf("parent Write after child deny = %+v", got)
+	for _, id := range []string{child.ID, grandchild.ID} {
+		if got := backend.evaluateRules(id, "", write); got.Effect != permissions.Deny {
+			t.Fatalf("%s ignored the nearer deny: %+v", id, got)
+		}
+	}
+	for _, id := range []string{parent.ID, sibling.ID} {
+		if got := backend.evaluateRules(id, "", write); got.Effect != permissions.Allow {
+			t.Fatalf("%s affected by another branch's deny: %+v", id, got)
+		}
+	}
+	for _, rule := range listRules(t, base, "session_id="+parent.ID).Rules {
+		if rule.Effect == "allow" {
+			url := base + "/v1/permissions/rules/" + rule.ID + "?scope=session&session_id=" + parent.ID
+			if code := doJSON(t, http.MethodDelete, url, nil, nil); code != http.StatusOK {
+				t.Fatalf("revoke ancestor allow: %d", code)
+			}
+		}
+	}
+	if got := backend.evaluateRules(sibling.ID, "", write); got.Effect == permissions.Allow {
+		t.Fatalf("sibling kept revoked ancestor allow: %+v", got)
+	}
+}
+
+func TestChildPermissionRechecksAncestorRuleBeforeRegisteringWaiter(t *testing.T) {
+	for _, effect := range []string{"allow", "deny"} {
+		t.Run(effect, func(t *testing.T) {
+			backend, _, base := childSessionFixture(t, &scriptedClient{response: "ok"})
+			parent := createTestSession(t, base)
+			child := mustCreateChild(t, base, parent.ID)
+			rt, err := backend.loadRuntimeByID(child.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backend.releaseRuntime(rt)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req := tools.GateRequest{Context: tools.WithToolCallID(ctx, "child-write"), Tool: "Write", Command: "notes.txt"}
+			initial := backend.evaluateRules(child.ID, child.CWD, req)
+			decision, reason := runToolGate(protocol.RunOptions{PermissionMode: "normal"}, req, initial, func(req tools.GateRequest) (tools.GateDecision, string) {
+				// The gate has decided to ask, but the waiter is not registered yet.
+				addSessionRule(t, base, parent.ID, "Write", "allow")
+				if effect == "deny" {
+					addSessionRule(t, base, parent.ID, "Write", "deny")
+				}
+				return backend.waitPermission(rt, "child-run", req, false, req.Context, permissionPrompt{root: child.CWD, settleable: true})
+			})
+			rt.mu.Lock()
+			events, err := rt.eventsAfterLocked(0)
+			rt.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hasToolHistoryEvent(events, protocol.EventPermissionRequest) {
+				t.Fatal("published a prompt after the ancestor rule took effect")
+			}
+			auto := autoResolved(events)
+			if effect == "deny" {
+				if decision != tools.GateReject || reason != "denied by permission rule Write" || len(auto) != 0 {
+					t.Fatalf("decision=%v reason=%q auto_resolved=%+v", decision, reason, auto)
+				}
+				return
+			}
+			want := protocol.PermissionAutoResolved{ToolCallID: "child-write", Tool: "Write", Command: "notes.txt", Source: "rule", Rule: "Write", Scope: "session"}
+			if decision != tools.GateAllowOnce || len(auto) != 1 || auto[0] != want {
+				t.Fatalf("decision=%v reason=%q auto_resolved=%+v, want one %+v", decision, reason, auto, want)
+			}
+		})
+	}
+}
+
+func TestChildSessionGrantUsesPlatformWorkspaceIdentity(t *testing.T) {
+	backend, _, base := childSessionFixture(t, &scriptedClient{response: "ok"})
+	parent := createTestSession(t, base)
+	variant := strings.ToUpper(parent.CWD)
+	if variant == parent.CWD {
+		variant = strings.ToLower(parent.CWD)
+	}
+	child := mustCreateChild(t, base, parent.ID)
+	addSessionRule(t, base, parent.ID, "Write", "allow")
+	req := tools.GateRequest{Tool: "Write", Command: "notes.txt"}
+	got := backend.evaluateRules(child.ID, variant, req)
+	if (got.Effect == permissions.Allow) != (runtime.GOOS == "windows") {
+		t.Fatalf("ancestor grant across case variants %q and %q = %+v", parent.CWD, variant, got)
+	}
+}
+
+func TestChildSessionRequiresGrantInCurrentWorkspace(t *testing.T) {
+	backend, store, base := childSessionFixture(t, &scriptedClient{response: "ok"})
+	parent := createTestSession(t, base)
+	child := mustCreateChild(t, base, parent.ID)
+	// A version 1 file written before session grants recorded their workspace.
+	legacy := []byte(`{"version":1,"rules":[{"id":"r_old","rule":"Edit(src/**)","effect":"allow"},{"id":"r_deny","rule":"Bash","effect":"deny"}]}`)
+	if err := os.WriteFile(backend.sessionRulesPath(parent.ID), legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(id, root string, wantAllow bool) {
+		t.Helper()
+		req := tools.GateRequest{Tool: "Edit", Command: filepath.Join(root, "src", "a.go")}
+		got := backend.evaluateRules(id, root, req)
+		if (got.Effect == permissions.Allow) != wantAllow {
+			t.Fatalf("session %s root %s: got %+v, want allow %v", id, root, got, wantAllow)
+		}
+	}
+	check(parent.ID, parent.CWD, true)
+	check(child.ID, parent.CWD, false)
+	if got := backend.evaluateRules(child.ID, parent.CWD, tools.GateRequest{Tool: "Bash", Command: "git --help"}); got.Effect != permissions.Deny {
+		t.Fatalf("legacy ancestor deny = %+v", got)
+	}
+	addSessionRule(t, base, parent.ID, "Edit(src/**)", "allow")
+	check(child.ID, parent.CWD, true)
+	second := t.TempDir()
+	setLastRun(t, store, parent.ID, protocol.RunOptions{WorkspaceRoots: []protocol.WorkspaceRoot{{Path: second, Access: "write"}}})
+	check(child.ID, second, false)
+	addSessionRule(t, base, parent.ID, "Edit(src/**)", "allow")
+	check(child.ID, second, true)
+	setLastRun(t, store, parent.ID, protocol.RunOptions{})
+	check(child.ID, parent.CWD, true)
+	if rules := listRules(t, base, "session_id="+parent.ID).Rules; len(rules) != 2 {
+		t.Fatalf("re-grant duplicated legacy rules: %+v", rules)
 	}
 }
 

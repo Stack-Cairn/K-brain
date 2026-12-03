@@ -1333,7 +1333,7 @@ func TestRoleDispatchChildOptionsNotWiderThanParent(t *testing.T) {
 	parent := createTestSession(t, f.base)
 	f.setNamed(t, parent.ID, "alpha")
 	// No sandbox here: this machine may not enforce one (childRunOptions
-	// keeps it, see TestChildRunOptionsCapPermissions).
+	// keeps it, see TestChildRunOptionsInheritPermissions).
 	in := &protocol.RunOptions{
 		ChildSessions: true, AgentRoles: true, PermissionMode: permissions.FullAccess, ApprovalPolicy: "auto",
 		Tools: &protocol.ToolSelection{Policies: map[string]string{"Bash": "deny"}},
@@ -1353,12 +1353,12 @@ func TestRoleDispatchChildOptionsNotWiderThanParent(t *testing.T) {
 	if err := json.Unmarshal(child.LastRun.Options, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if stored.PermissionMode != permissions.Normal || stored.ApprovalPolicy != "ask" || stored.Tools == nil ||
+	if stored.PermissionMode != permissions.FullAccess || stored.ApprovalPolicy != "auto" || stored.Tools == nil ||
 		stored.Tools.Policies["Bash"] != "deny" || len(stored.ReferencedRoles) != 0 || !stored.ChildSessions {
 		t.Fatalf("child options = %+v", stored)
 	}
 	if !slices.Equal(mustJSON(t, stored), mustJSON(t, childRunOptions(stored))) {
-		t.Fatalf("stored child options are not capped: %+v", stored)
+		t.Fatalf("deriving child options again changed the stored options: %+v", stored)
 	}
 	// The role is fixed at creation (phase 4): no write may change it.
 	if err := f.store.SetTitle(child.ID, "renamed"); err != nil {

@@ -155,6 +155,31 @@ func TestStartSessionPolicyUnreadableRules(t *testing.T) {
 	}
 }
 
+func TestStartSessionPendingApprovalChecksProjectDeny(t *testing.T) {
+	model := newStartSessionModel(startArgs("Survey", "suggested", "Separable."))
+	backend, store, base := childSessionFixture(t, model)
+	backend.permissionDir = t.TempDir()
+	parent := createTestSession(t, base)
+	workspace := t.TempDir()
+	options := protocol.RunOptions{ChildSessions: true, WorkspaceRoots: []protocol.WorkspaceRoot{{Path: workspace, Access: "write"}}}
+	run := startRunWithOptions(t, base, parent.ID, "pending-card", &options)
+	prompt := waitForPermission(t, backend, parent.ID)
+	rule := protocol.PermissionRuleCreate{Rule: StartSessionToolName, Effect: "deny", Scope: "project", Workspace: workspace}
+	if code := doJSON(t, http.MethodPost, base+"/v1/permissions/rules", rule, nil); code != http.StatusCreated {
+		t.Fatalf("create workspace deny: %d", code)
+	}
+	url := base + "/v1/sessions/" + parent.ID + "/permissions/" + prompt.PermissionID
+	answer := protocol.PermissionDecisionRequest{ConversationID: parent.ID, RunID: run.RunID,
+		Decision: protocol.PermissionDecision{PermissionID: prompt.PermissionID, Decision: "allow_once"}}
+	if code := doJSON(t, http.MethodPost, url, answer, nil); code != http.StatusForbidden {
+		t.Fatalf("allow after workspace deny: %d", code)
+	}
+	waitForRunTerminal(t, base, parent.ID, run.RunID)
+	if children := childrenOf(t, store, parent.ID); len(children) != 0 {
+		t.Fatalf("denied approval opened a child: %+v", children)
+	}
+}
+
 func TestStartSessionPolicyDenyRuleBlocksSuggested(t *testing.T) {
 	model := newStartSessionModel(startArgs("Survey", "suggested", "Separable."))
 	backend, _, base := childSessionFixture(t, model)

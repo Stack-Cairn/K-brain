@@ -269,6 +269,178 @@ func TestPermissionRulesHTTPAllowAlwaysWithoutScopeIsSessionOnly(t *testing.T) {
 	}
 }
 
+func TestPermissionRulesHTTPConcurrentDescendantApprovals(t *testing.T) {
+	var batches [][]string
+	for range 8 {
+		batches = append(batches, []string{"git --help"})
+	}
+	backend, _, base := childSessionFixture(t, &rulesClient{batches: batches})
+	root := createTestSession(t, base)
+	branch := mustCreateChild(t, base, root.ID)
+	leaf := mustCreateChild(t, base, branch.ID)
+	secondLeaf := mustCreateChild(t, base, branch.ID)
+	askLeaf := mustCreateChild(t, base, branch.ID)
+	sibling := mustCreateChild(t, base, root.ID)
+	other := createTestSession(t, base)
+	type pending struct {
+		session string
+		run     protocol.RunAccepted
+		prompt  protocol.PermissionRequest
+	}
+	start := func(id, key string, explicitAsk bool) pending {
+		t.Helper()
+		opts := &protocol.RunOptions{Mode: "agent", PermissionMode: permissions.Normal}
+		if explicitAsk {
+			opts.Tools = &protocol.ToolSelection{Policies: map[string]string{"Bash": "ask"}}
+		}
+		run := startRunWithOptions(t, base, id, key, opts)
+		return pending{id, run, waitForPermission(t, backend, id)}
+	}
+	finish := func(p pending, wantFailure bool) {
+		t.Helper()
+		waitUntil(t, "approval resumes run in "+p.session, func() bool { return backend.loadedActiveRun(p.session) == nil })
+		events := waitForRun(t, base, p.session, p.run.AcceptedSeq-1)
+		results := toolResults(t, events)
+		if terminalOf(t, events) != protocol.EventRunCompleted || len(results) != 1 || results[0].Failed != wantFailure {
+			t.Fatalf("%s tool results = %+v, want failure %v", p.session, results, wantFailure)
+		}
+	}
+	parentPrompt := start(root.ID, "root", false)
+	branchPrompt := start(branch.ID, "branch", false)
+	leafPrompt := start(leaf.ID, "leaf", false)
+	secondPrompt := start(secondLeaf.ID, "second-leaf", false)
+	asked := start(askLeaf.ID, "explicit-ask", true)
+	side := start(sibling.ID, "sibling", false)
+	unrelated := start(other.ID, "unrelated", false)
+	answerLeaf := protocol.PermissionDecisionRequest{ConversationID: leaf.ID, RunID: leafPrompt.run.RunID,
+		Decision: protocol.PermissionDecision{PermissionID: leafPrompt.prompt.PermissionID, Decision: "allow_once"}}
+	postLeafAnswer := func(sessionID string) int {
+		return doJSON(t, http.MethodPost, base+"/v1/sessions/"+sessionID+"/permissions/"+leafPrompt.prompt.PermissionID, answerLeaf, nil)
+	}
+	if code := postLeafAnswer(branch.ID); code != http.StatusNotFound {
+		t.Fatalf("answer child prompt on parent endpoint: %d", code)
+	}
+
+	answerPermission(t, base, branch.ID, branchPrompt.prompt.PermissionID, "allow_once", "")
+	finish(branchPrompt, false)
+	if rules := listRules(t, base, "session_id="+branch.ID).Rules; len(rules) != 0 {
+		t.Fatalf("allow_once stored rules: %+v", rules)
+	}
+	if current := waitForPermission(t, backend, leaf.ID); current.PermissionID != leafPrompt.prompt.PermissionID {
+		t.Fatalf("allow_once replaced descendant prompt %s with %s", leafPrompt.prompt.PermissionID, current.PermissionID)
+	}
+	branchPrompt = start(branch.ID, "branch-again", false)
+	decision := protocol.PermissionDecision{PermissionID: branchPrompt.prompt.PermissionID, Decision: "allow_always", Scope: "session"}
+	url := base + "/v1/sessions/" + branch.ID + "/permissions/" + decision.PermissionID
+	if code := doJSON(t, http.MethodPost, url, protocol.PermissionDecisionRequest{ConversationID: branch.ID, RunID: branchPrompt.run.RunID, Decision: decision}, nil); code != http.StatusOK {
+		t.Fatalf("remember branch rule: %d", code)
+	}
+	finish(branchPrompt, false)
+	finish(leafPrompt, false)
+	finish(secondPrompt, false)
+	if code := postLeafAnswer(leaf.ID); code != http.StatusNotFound {
+		t.Fatalf("answer already settled child prompt: %d", code)
+	}
+	for _, p := range []pending{parentPrompt, asked, side, unrelated} {
+		// Only the original waiter accepts this answer. A rule that already
+		// released an isolated request makes this endpoint return 404.
+		answerPermission(t, base, p.session, p.prompt.PermissionID, "reject", "")
+		finish(p, true)
+	}
+}
+
+func TestSettingsSessionAllowResumesPendingFamily(t *testing.T) {
+	backend, _, base := childSessionFixture(t, &rulesClient{batches: [][]string{{"git --help"}, {"git --help"}, {"git --help"}, {"git --help"}}})
+	parent := createTestSession(t, base)
+	child := mustCreateChild(t, base, parent.ID)
+	grandchild := mustCreateChild(t, base, child.ID)
+	other := createTestSession(t, base)
+	type waiting struct {
+		id     string
+		run    protocol.RunAccepted
+		prompt protocol.PermissionRequest
+	}
+	start := func(id string) waiting {
+		t.Helper()
+		run := startRunWithOptions(t, base, id, "pending", &protocol.RunOptions{PermissionMode: permissions.Normal})
+		return waiting{id, run, waitForPermission(t, backend, id)}
+	}
+	family := []waiting{start(parent.ID), start(child.ID), start(grandchild.ID)}
+	isolated := start(other.ID)
+	addSessionRule(t, base, parent.ID, "Bash(git --help:*)", "allow")
+	for _, p := range family {
+		waitUntil(t, "settings grant resumes "+p.id, func() bool { return backend.loadedActiveRun(p.id) == nil })
+		events := waitForRun(t, base, p.id, p.run.AcceptedSeq-1)
+		results := toolResults(t, events)
+		if terminalOf(t, events) != protocol.EventRunCompleted || len(results) != 1 || results[0].Failed {
+			t.Fatalf("%s tool results = %+v", p.id, results)
+		}
+		var decisions []protocol.PermissionDecision
+		for _, event := range events {
+			if event.Type == protocol.EventPermissionResult {
+				var decision protocol.PermissionDecision
+				if err := json.Unmarshal(event.Payload, &decision); err != nil {
+					t.Fatal(err)
+				}
+				decisions = append(decisions, decision)
+			}
+		}
+		if len(decisions) != 1 || decisions[0].PermissionID != p.prompt.PermissionID || decisions[0].Decision != "allow_once" || !strings.Contains(decisions[0].Reason, "Bash(git --help:*)") {
+			t.Fatalf("%s prompt resolutions = %+v", p.id, decisions)
+		}
+	}
+	answerPermission(t, base, other.ID, isolated.prompt.PermissionID, "reject", "")
+	waitForRunTerminal(t, base, other.ID, isolated.run.RunID)
+}
+
+func TestPermissionAnswerHonorsAncestorDenyAddedWhileWaiting(t *testing.T) {
+	for _, answer := range []string{"allow_once", "allow_always"} {
+		t.Run(answer, func(t *testing.T) {
+			backend, _, base := childSessionFixture(t, &rulesClient{batches: [][]string{{"git --help"}}})
+			parent := createTestSession(t, base)
+			child := mustCreateChild(t, base, parent.ID)
+			run := startRunWithOptions(t, base, child.ID, "waiting", &protocol.RunOptions{PermissionMode: permissions.Normal})
+			prompt := waitForPermission(t, backend, child.ID)
+			if prompt.Suggestion == nil {
+				t.Fatal("expected a prompt that can remember this command")
+			}
+			addSessionRule(t, base, parent.ID, "Bash", "deny")
+			url := base + "/v1/sessions/" + child.ID + "/permissions/" + prompt.PermissionID
+			in := protocol.PermissionDecisionRequest{ConversationID: child.ID, RunID: run.RunID,
+				Decision: protocol.PermissionDecision{PermissionID: prompt.PermissionID, Decision: answer, Scope: "session"}}
+			var response map[string]any
+			if code := doJSON(t, http.MethodPost, url, in, &response); code != http.StatusForbidden ||
+				response["errorCode"] != "permission_denied_by_rule" || response["error"] != "denied by permission rule Bash" {
+				t.Fatalf("approval response = %d %+v", code, response)
+			}
+			events := waitForRun(t, base, child.ID, run.AcceptedSeq-1)
+			results := toolResults(t, events)
+			if len(results) != 1 || !results[0].Failed || terminalOf(t, events) != protocol.EventRunCompleted {
+				t.Fatalf("denied tool results = %+v", results)
+			}
+			resolved := 0
+			for _, event := range events {
+				if event.Type == protocol.EventPermissionResult {
+					var decision protocol.PermissionDecision
+					if err := json.Unmarshal(event.Payload, &decision); err != nil {
+						t.Fatal(err)
+					}
+					if decision.PermissionID != prompt.PermissionID || decision.Decision != "reject" || decision.Reason != response["error"] {
+						t.Fatalf("resolution = %+v, HTTP reason %q", decision, response["error"])
+					}
+					resolved++
+				}
+			}
+			if resolved != 1 || len(listRules(t, base, "session_id="+child.ID).Rules) != 0 {
+				t.Fatalf("expected one rejection without a remembered child rule, got %d resolutions", resolved)
+			}
+			if code := doJSON(t, http.MethodPost, url, in, nil); code != http.StatusNotFound {
+				t.Fatalf("repeat approval = %d", code)
+			}
+		})
+	}
+}
+
 func TestPermissionRulesHTTPDenyRuleRefusesInAlwaysMode(t *testing.T) {
 	base, _ := newRulesServer(t, &rulesClient{batches: [][]string{{"git --help"}}})
 	sess := createTestSession(t, base)
@@ -357,6 +529,48 @@ func TestSettleCoveredPermissionsReleasesOnlyCoveredWaiters(t *testing.T) {
 	}
 	if _, ok := rt.permissions["covered"]; ok {
 		t.Fatal("the released prompt stays listed")
+	}
+}
+
+func TestFailedRememberAfterWaiterCancellation(t *testing.T) {
+	rt := newChildTestRuntime(t)
+	rt.permissions = make(map[string]*permissionWaiter)
+	s := &Server{eventDir: rt.eventDir}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	requested := rt.changed
+	finished := make(chan tools.GateDecision, 1)
+	go func() {
+		prompt := permissionPrompt{suggestion: &protocol.PermissionSuggestion{Rules: []string{"Bash(ls:*)"}}}
+		decision, _ := s.waitPermission(rt, "run-1", tools.GateRequest{Tool: "Bash", Command: "ls"}, false, ctx, prompt)
+		finished <- decision
+	}()
+	select {
+	case <-requested:
+	case <-ctx.Done():
+		t.Fatal("permission was never requested")
+	}
+	// Claim the waiter as the HTTP handler does, then let cancellation finish
+	// while the handler still owns the claim.
+	rt.mu.Lock()
+	var claimed *permissionWaiter
+	for id, p := range rt.permissions {
+		claimed = p
+		delete(rt.permissions, id)
+	}
+	rt.mu.Unlock()
+	if claimed == nil {
+		t.Fatal("missing waiter")
+	}
+	cancel()
+	if got := <-finished; got != tools.GateReject {
+		t.Fatalf("cancelled decision = %v", got)
+	}
+	if err := s.rememberClaimedPermission(rt, claimed, "project"); err == nil {
+		t.Fatal("project rules should be unavailable")
+	}
+	if len(rt.permissions) != 0 {
+		t.Fatal("failed remember restored the cancelled waiter")
 	}
 }
 

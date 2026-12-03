@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,8 @@ type StoredRule struct {
 	Effect        Effect    `json:"effect"`
 	CreatedAt     time.Time `json:"created_at"`
 	SourceSession string    `json:"source_session,omitempty"`
+	// InheritRoots are workspaces where this session rule was explicitly granted.
+	InheritRoots []string `json:"inherit_roots,omitempty"`
 }
 
 // RuleSet is the rules of one scope.
@@ -100,6 +103,21 @@ func projectKey(root string) (string, error) {
 		key = strings.ToLower(key)
 	}
 	return key, nil
+}
+
+// SameProjectRoot compares absolute directories using the project-rule file identity.
+func SameProjectRoot(left, right string) bool {
+	a, err := projectKey(left)
+	if err != nil {
+		return false
+	}
+	b, err := projectKey(right)
+	return err == nil && a == b
+}
+
+// InheritsIn reports whether this grant was issued for the workspace.
+func (r StoredRule) InheritsIn(root string) bool {
+	return slices.ContainsFunc(r.InheritRoots, func(granted string) bool { return SameProjectRoot(granted, root) })
 }
 
 // LoadFile reads a rules file. A missing file is an empty rule set; a corrupt one is
@@ -195,8 +213,16 @@ func AddRule(path, projectRoot string, rule StoredRule) (StoredRule, error) {
 	if err != nil {
 		return StoredRule{}, err
 	}
-	for _, existing := range f.Rules {
+	for i, existing := range f.Rules {
 		if existing.Rule == rule.Rule && existing.Effect == rule.Effect {
+			for _, root := range rule.InheritRoots {
+				if !f.Rules[i].InheritsIn(root) {
+					f.Rules[i].InheritRoots = append(f.Rules[i].InheritRoots, root)
+				}
+			}
+			if len(f.Rules[i].InheritRoots) != len(existing.InheritRoots) {
+				return f.Rules[i], saveFile(path, f)
+			}
 			return existing, nil
 		}
 	}

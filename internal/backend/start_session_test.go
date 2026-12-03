@@ -357,7 +357,7 @@ func TestStartSessionSuggestedDeclined(t *testing.T) {
 	}
 }
 
-func TestStartSessionSuggestedAsksInFullAccessAndChildIsCapped(t *testing.T) {
+func TestStartSessionSuggestedAsksInFullAccessAndChildKeepsOptions(t *testing.T) {
 	model := newStartSessionModel(startArgs("Write docs", "suggested", "Docs are separate."))
 	backend, store, base := childSessionFixture(t, model)
 	parent := createTestSession(t, base)
@@ -374,12 +374,12 @@ func TestStartSessionSuggestedAsksInFullAccessAndChildIsCapped(t *testing.T) {
 	if err := json.Unmarshal(children[0].LastRun.Options, &childOptions); err != nil {
 		t.Fatal(err)
 	}
-	if childOptions.PermissionMode != permissions.Normal || childOptions.ApprovalPolicy != "ask" || !childOptions.ChildSessions {
+	if childOptions.PermissionMode != permissions.FullAccess || childOptions.ApprovalPolicy != "auto" || !childOptions.ChildSessions {
 		t.Fatalf("child options = %+v", childOptions)
 	}
 }
 
-func TestStartSessionChildOfFullAccessParentRunsInNormalMode(t *testing.T) {
+func TestStartSessionChildOfFullAccessParentKeepsFullAccess(t *testing.T) {
 	model := newStartSessionModel(startArgs("Edit files", "instructed", ""))
 	_, store, base := childSessionFixture(t, model)
 	parent := createTestSession(t, base)
@@ -393,7 +393,7 @@ func TestStartSessionChildOfFullAccessParentRunsInNormalMode(t *testing.T) {
 	if err := json.Unmarshal(children[0].LastRun.Options, &childOptions); err != nil {
 		t.Fatal(err)
 	}
-	if childOptions.PermissionMode != permissions.Normal {
+	if childOptions.PermissionMode != permissions.FullAccess {
 		t.Fatalf("child permission mode = %q", childOptions.PermissionMode)
 	}
 	if children[0].LastRun.Model != "fixture-model" || children[0].LastRun.Provider != "fixture" {
@@ -401,7 +401,7 @@ func TestStartSessionChildOfFullAccessParentRunsInNormalMode(t *testing.T) {
 	}
 }
 
-func TestChildRunOptionsCapPermissions(t *testing.T) {
+func TestChildRunOptionsInheritPermissions(t *testing.T) {
 	parent := protocol.RunOptions{
 		Mode: "agent", ApprovalPolicy: "auto", PermissionMode: permissions.AutoEdit, PlanModeEnabled: true,
 		Sandbox:                 &protocol.RunSandbox{Mode: "workspace"},
@@ -410,13 +410,13 @@ func TestChildRunOptionsCapPermissions(t *testing.T) {
 		Tools:                   &protocol.ToolSelection{Policies: map[string]string{"Browser": "allow", "Bash": "ask"}},
 		ChildSessions:           true, ChildSessionLimit: 3,
 	}
-	for mode, want := range map[string]string{permissions.AutoEdit: permissions.Normal, permissions.FullAccess: permissions.Normal, permissions.Always: permissions.Normal, permissions.AutoReview: permissions.AutoReview, permissions.Normal: permissions.Normal, "": ""} {
+	for _, mode := range []string{permissions.AutoEdit, permissions.FullAccess, permissions.Always, permissions.AutoReview, permissions.Normal} {
 		parent.PermissionMode = mode
 		out := childRunOptions(parent)
-		if out.PermissionMode != want {
+		if out.PermissionMode != mode {
 			t.Fatalf("%q -> %q", mode, out.PermissionMode)
 		}
-		if out.ApprovalPolicy != "ask" || out.PlanModeEnabled || out.ClientTools != nil || out.ReferencedConversations != nil ||
+		if out.ApprovalPolicy != parent.ApprovalPolicy || out.PlanModeEnabled || out.ClientTools != nil || out.ReferencedConversations != nil ||
 			out.Sandbox == nil || out.Sandbox == parent.Sandbox || !out.ChildSessions || out.ChildSessionLimit != 3 {
 			t.Fatalf("child options = %+v", out)
 		}
