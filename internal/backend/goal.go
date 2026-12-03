@@ -156,11 +156,11 @@ func withGoalRound(ctx context.Context) context.Context {
 	return context.WithValue(ctx, goalRoundKey{}, true)
 }
 
-// runtimePromptRun reports a run whose prompt the runtime wrote: a wake run or a
-// goal continuation round.
+// runtimePromptRun reports a run whose prompt the runtime wrote: a wake run, a
+// goal continuation round or a child report run.
 func runtimePromptRun(ctx context.Context) bool {
 	round, _ := ctx.Value(goalRoundKey{}).(bool)
-	return round || isWakeRun(ctx)
+	return round || isWakeRun(ctx) || isChildReportRun(ctx)
 }
 
 func (s *Server) handleGoal(w http.ResponseWriter, r *http.Request, id string) {

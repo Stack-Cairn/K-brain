@@ -23,6 +23,7 @@ var desktopSlashActions = []protocol.SlashCommand{
 	{Name: "compact", Description: "Compact the conversation context", Kind: "action", Source: "builtin"},
 	{Name: "model", Description: "Switch the model", ArgumentHint: "[name]", Kind: "action", Source: "builtin"},
 	{Name: "rewind", Description: "Rewind file changes from the latest turn", Kind: "action", Source: "builtin"},
+	{Name: "child", Description: "Open a child session under this conversation", Kind: "action", Source: "builtin"},
 }
 
 // builtinPromptCommands are prompt commands every workspace has. They expand like user

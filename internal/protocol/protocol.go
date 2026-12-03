@@ -89,11 +89,82 @@ type SessionSummary struct {
 	// ForkedFrom names the session this one was branched from; ForkSeq is the last copied message.
 	ForkedFrom string `json:"forked_from,omitempty"`
 	ForkSeq    int    `json:"fork_seq,omitempty"`
+	// ParentSessionID names the parent of a child session and Origin says who
+	// opened it ("user" or "model"); Depth is 0 for a top-level session
+	// (capability child_sessions). Subagent sessions never carry them.
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	Origin          string `json:"origin,omitempty"`
+	Depth           int    `json:"depth,omitempty"`
 	// ExternalRun is set while another process sharing the data root (the kn
 	// terminal UI, kn run, or another backend) is running a turn in this session
 	// (capability session_external_runs). This backend refuses runs and history
 	// edits for the session until it is cleared.
 	ExternalRun *SessionExternalRun `json:"external_run,omitempty"`
+	// ActiveRun is set while this backend runs a turn in the session and has its
+	// runtime loaded (capability model_child_sessions). It never appears with
+	// ExternalRun. Clients attach to the run by its client_request_id.
+	ActiveRun *SessionActiveRun `json:"active_run,omitempty"`
+	// Delegation is set on a child session a model opened with StartSession
+	// (capability model_child_sessions); the task text itself is the session's
+	// first message.
+	Delegation *SessionDelegation `json:"delegation,omitempty"`
+	// PendingChildReports lists the child-session reports the model has not
+	// seen yet, without their text; ChildReportsHeld is true while they do
+	// not start a run by themselves (capability child_reports).
+	PendingChildReports []MessageChildReport `json:"pending_child_reports,omitempty"`
+	ChildReportsHeld    bool                 `json:"child_reports_held,omitempty"`
+	// Role is the role the session was created with (capability
+	// session_roles), without its prompt. It never changes.
+	Role *SessionRole `json:"role,omitempty"`
+}
+
+// SessionRole is the part of a session's role snapshot clients show. Access
+// is "readonly" when the session only has read-only tools, else empty.
+type SessionRole struct {
+	ID     string      `json:"id"`
+	Name   string      `json:"name"`
+	Avatar *RoleAvatar `json:"avatar,omitempty"`
+	Access string      `json:"access,omitempty"`
+}
+
+// RoleAvatar is a role's avatar: a glyph and a preset color name.
+type RoleAvatar struct {
+	Glyph string `json:"glyph"`
+	Color string `json:"color"`
+}
+
+// MessageChildReport names one child session report: the child, its title
+// and how its run ended ("completed", "failed" or "cancelled").
+type MessageChildReport struct {
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+	State     string `json:"state"`
+}
+
+// SessionActiveRun names the turn this backend is running in a session.
+type SessionActiveRun struct {
+	RunID           string `json:"run_id"`
+	ClientRequestID string `json:"client_request_id"`
+	// AwaitingUser is true while a permission prompt, question or MCP
+	// elicitation of the run waits for an answer.
+	AwaitingUser bool `json:"awaiting_user,omitempty"`
+}
+
+// SessionDelegation describes how a model handed a task to a child session.
+// Initiation is "instructed" (the user asked for it) or "suggested" (the user
+// approved the model's suggestion); State is "running" until the delegated run
+// ends, then "finished", and "reported" once its report is queued for the
+// parent (capability child_reports). A stored "running" with no run serving it (the
+// process that ran it is gone) reads as "interrupted" once it is older than
+// two minutes. StartedAt is when the child was created; older sessions lack it.
+type SessionDelegation struct {
+	Initiation       string    `json:"initiation"`
+	Reason           string    `json:"reason,omitempty"`
+	State            string    `json:"state"`
+	ParentRunID      string    `json:"parent_run_id"`
+	ParentToolCallID string    `json:"parent_tool_call_id,omitempty"`
+	ClientRequestID  string    `json:"client_request_id"`
+	StartedAt        time.Time `json:"started_at,omitzero"`
 }
 
 // SessionExternalRun describes a turn running in another process.
@@ -198,11 +269,16 @@ type Message struct {
 	// Origin is "background" on a user-role notice the runtime delivered on its
 	// own (a wait result, a process exit, a background task report, a goal
 	// continuation round, the new-context notice, the output-limit continuation
-	// reminder); it is absent on messages the user wrote.
+	// reminder), and "delegated" on the task a parent session's model handed to
+	// a child session it opened (capability model_child_sessions); it is absent
+	// on messages the user wrote.
 	Origin string `json:"origin,omitempty"`
 	// Authored exposes persisted user provenance for history display. It is
 	// output metadata; ToAIMessage does not trust clients to assign authorship.
 	Authored bool `json:"authored,omitempty"`
+	// ChildReports names the child sessions whose reports a background
+	// message carries (capability child_reports). Output only.
+	ChildReports []MessageChildReport `json:"child_reports,omitempty"`
 }
 
 type ContentBlock struct {
@@ -418,6 +494,22 @@ type PermissionRequest struct {
 	// Preview is the change a file tool (write, edit, Write, Edit) will make;
 	// absent for other tools and when there is nothing to show.
 	Preview *PermissionPreview `json:"preview,omitempty"`
+	// Detail carries tool-specific content to show; Kind says which kind
+	// (capability model_child_sessions adds "start_session").
+	Detail *PermissionDetail `json:"detail,omitempty"`
+}
+
+// PermissionDetail is the content of a prompt that is more than a command. For
+// kind "start_session" Title, Brief and Reason describe the child session the
+// model suggests; the options are allow_once (start it), do_here and reject.
+// Answer do_here with decision "reject" and reason "do_here". Role (capability
+// agent_roles) is the role the child session would work in.
+type PermissionDetail struct {
+	Kind   string       `json:"kind"`
+	Title  string       `json:"title,omitempty"`
+	Brief  string       `json:"brief,omitempty"`
+	Reason string       `json:"reason,omitempty"`
+	Role   *SessionRole `json:"role,omitempty"`
 }
 
 // PermissionPreview shows a pending file change while the user decides.
@@ -677,6 +769,15 @@ type RunTerminal struct {
 	// shutdown interrupted; it is absent when the run was stopped.
 	CancelReason string `json:"cancel_reason,omitempty"`
 	Usage        *Usage `json:"usage,omitempty"`
+	// ParentRun names the run this run's end started in the parent session
+	// to take its report (capability child_reports).
+	ParentRun *ParentRunRef `json:"parent_run,omitempty"`
+}
+
+// ParentRunRef names a run in a parent session by its client_request_id.
+type ParentRunRef struct {
+	SessionID       string `json:"session_id"`
+	ClientRequestID string `json:"client_request_id"`
 }
 
 // ErrorDetail is the structured form of a model failure. Kind is one of
@@ -712,6 +813,13 @@ type CreateSessionRequest struct {
 	Model    ModelRef  `json:"model"`
 	Title    string    `json:"title,omitempty"`
 	Messages []Message `json:"messages,omitempty"`
+	// ParentSessionID opens the session as a child of that session; Origin may
+	// only be empty or "user" (capability child_sessions).
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	Origin          string `json:"origin,omitempty"`
+	// RoleID gives the session that role from /v1/roles (capability
+	// session_roles); a role with a model sets the session's model.
+	RoleID string `json:"role_id,omitempty"`
 }
 
 type RunOptions struct {
@@ -751,6 +859,26 @@ type RunOptions struct {
 	// them, through the ReadConversation tool; background wake-ups do not
 	// inherit them.
 	ReferencedConversations []ReferencedConversation `json:"referenced_conversations,omitempty"`
+	// ChildSessions (capability model_child_sessions) offers the StartSession
+	// tool in agent mode outside plan mode, unless the session is already two
+	// levels deep or is a subagent session.
+	ChildSessions bool `json:"child_sessions,omitempty"`
+	// ChildSessionLimit is the number of running child sessions at which the
+	// model must ask the user before opening another; 0 means 5.
+	ChildSessionLimit int `json:"child_session_limit,omitempty"`
+	// AgentRoles (capability agent_roles) says the client shows the role on a
+	// start-session card. Only then does StartSession take "role" and list the
+	// roles, and only then are referenced_roles used. It is kept in last_run,
+	// so child report runs follow it; a child session's options never carry it.
+	AgentRoles bool `json:"agent_roles,omitempty"`
+	// ReferencedRoles (capability agent_roles) are the roles the user named in
+	// this message. They let StartSession open each of them once without
+	// asking, in this run and the child report runs before the next user run.
+	// Ignored unless agent_roles is set.
+	ReferencedRoles []ReferencedRole `json:"referenced_roles,omitempty"`
+	// ReadOnlyRole is set by the backend for a run in a session whose role is
+	// read-only. It is never read from or written to JSON.
+	ReadOnlyRole bool `json:"-"`
 }
 
 // ReferencedConversation is one conversation a run may read. ID is the client's
@@ -760,6 +888,11 @@ type ReferencedConversation struct {
 	ID        string `json:"id"`
 	SessionID string `json:"session_id"`
 	Title     string `json:"title,omitempty"`
+}
+
+// ReferencedRole is one role from /v1/roles the user named in a message.
+type ReferencedRole struct {
+	ID string `json:"id"`
 }
 
 // PreviewCreated is an HTML preview kept for a session.
@@ -1055,12 +1188,24 @@ func (e Event) Validate() error {
 // protocol shape. Use FromAIMessageValidated when malformed provider data must
 // be rejected instead of returned for inspection.
 // FromAIMessage converts a provider message into the canonical protocol shape.
+// FromAIChildReports converts the child report refs of a message or summary.
+func FromAIChildReports(refs []ai.ChildReportRef) []MessageChildReport {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]MessageChildReport, len(refs))
+	for i, ref := range refs {
+		out[i] = MessageChildReport{SessionID: ref.SessionID, Title: ref.Title, State: ref.State}
+	}
+	return out
+}
+
 func FromAIMessage(m ai.Message) Message {
 	model, provider := m.Model, ""
 	if left, right, ok := strings.Cut(m.Model, " @ "); ok {
 		model, provider = left, right
 	}
-	out := Message{ID: m.ID, Role: m.Role, ToolCallID: m.ToolCallID, Name: m.Name, Model: model, Provider: provider, Usage: FromAIUsage(m.Usage), HostedSearch: fromAIHostedSearch(m.HostedSearch), StopReason: string(m.StopReason), Error: m.Error, ErrorDetail: FromAIErrorDetail(m.ErrorDetail), CancelReason: m.CancelReason, CreatedAt: m.SentAt, Origin: m.Origin, Authored: m.Role == RoleUser && m.Authored}
+	out := Message{ID: m.ID, Role: m.Role, ToolCallID: m.ToolCallID, Name: m.Name, Model: model, Provider: provider, Usage: FromAIUsage(m.Usage), HostedSearch: fromAIHostedSearch(m.HostedSearch), StopReason: string(m.StopReason), Error: m.Error, ErrorDetail: FromAIErrorDetail(m.ErrorDetail), CancelReason: m.CancelReason, CreatedAt: m.SentAt, Origin: m.Origin, Authored: m.Role == RoleUser && m.Authored, ChildReports: FromAIChildReports(m.ChildReports)}
 	if m.Reasoning != "" {
 		out.Content = append(out.Content, ContentBlock{Type: ContentThinking, Text: m.Reasoning})
 	}

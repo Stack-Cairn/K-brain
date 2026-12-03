@@ -182,10 +182,16 @@ func (s *Store) readPath(id, path string) (*sessionData, error) {
 	if d == nil {
 		return nil, fmt.Errorf("session %s: missing metadata", id)
 	}
+	// The role file wins over the transcript's "role", which a process that
+	// does not know roles may have dropped or nulled.
+	if role, found := readRoleFile(path); found {
+		d.Meta.Role = role
+	}
+	d.stored, d.storedRole = true, cloneRole(d.Meta.Role)
 	return d, nil
 }
 
-func (s *Store) write(d *sessionData) error {
+func (s *Store) write(d *sessionData) (retErr error) {
 	path := s.TranscriptPath(d.Meta.ID)
 	if s.projectScoped {
 		projectPath := filepath.Join(s.filesDir, projectDir(d.Meta.CWD), d.Meta.ID, "session.jsonl")
@@ -196,6 +202,10 @@ func (s *Store) write(d *sessionData) error {
 	if path == "" {
 		return fmt.Errorf("invalid session id %q", d.Meta.ID)
 	}
+	// A role is written only by the write that creates the session.
+	if d.stored && !roleEqual(d.storedRole, d.Meta.Role) {
+		return ErrRoleImmutable
+	}
 	dir := filepath.Dir(path)
 	info, err := os.Lstat(dir)
 	if err != nil {
@@ -203,6 +213,22 @@ func (s *Store) write(d *sessionData) error {
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("invalid session directory %s", dir)
+	}
+	// The role file goes first: it is written at creation (and backfilled for
+	// sessions created before it existed) and never replaced afterwards.
+	if d.Meta.Role != nil {
+		created, err := ensureRoleFile(path, d.Meta.Role)
+		if err != nil {
+			return err
+		}
+		if created && !d.stored {
+			// A session that failed to be created leaves no role file.
+			defer func() {
+				if retErr != nil {
+					_ = os.Remove(roleFilePathOf(path))
+				}
+			}()
+		}
 	}
 	f, err := os.CreateTemp(dir, ".session-*.tmp")
 	if err != nil {

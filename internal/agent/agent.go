@@ -102,6 +102,7 @@ func (a *Agent) reportRetries(ev Events) func() {
 
 type Agent struct {
 	planMode        *atomic.Bool
+	readOnly        *atomic.Bool // see SetReadOnly; subagents share it
 	Client          ai.Client
 	Model           string
 	ModelName       string
@@ -266,6 +267,18 @@ func (a *Agent) Steer(text string) { a.steer(pendingSteer{text: text}) }
 // running turn, or through OnOrphanedSteer when none is running. The message it
 // adds to the history carries ai.OriginBackground.
 func (a *Agent) Notify(text string) { a.steer(pendingSteer{text: text, notice: true}) }
+
+// AppendNotice adds a background notice that carries child session reports
+// to the history at once. Callers own the turn: they call it from the turn's
+// own callbacks or before the turn starts, never from another goroutine while
+// a turn runs. Unlike Notify it never reaches OnOrphanedSteer.
+func (a *Agent) AppendNotice(text string, reports []ai.ChildReportRef) {
+	now := time.Now()
+	message := ai.Message{Role: "user", Content: text, Origin: ai.OriginBackground, SentAt: &now, PromptSnapshots: a.memoryOffMarks(), ChildReports: reports}
+	a.msgsMu.Lock()
+	a.Messages = append(a.Messages, message)
+	a.msgsMu.Unlock()
+}
 
 func (a *Agent) steer(s pendingSteer) {
 	// The running check and the append share a.mu with the end of a turn, so a
@@ -476,6 +489,7 @@ func copyUsageMap(m map[string]ai.Usage) map[string]ai.Usage {
 func New(client ai.Client, model string, maxTokens int, systemPrompt string, opts ...Option) *Agent {
 	a := &Agent{
 		planMode:  &atomic.Bool{},
+		readOnly:  &atomic.Bool{},
 		Client:    client,
 		Model:     model,
 		MaxTokens: maxTokens,
@@ -648,13 +662,13 @@ func (a *Agent) AllTools() []tools.Tool {
 	if a.RunToolsSet {
 		// A run's tool set already holds the fallback search tool when the run
 		// enabled search and its policies allow the tool (applyRunOptions).
-		return a.withoutMemoryTools(a.withProcessToolLocked(append([]tools.Tool(nil), a.RunTools...)))
+		return a.readOnlyTools(a.withoutMemoryTools(a.withProcessToolLocked(append([]tools.Tool(nil), a.RunTools...))))
 	}
 	all := append(append(a.ownToolsLocked(), a.mcpTools...), a.pluginTools...)
 	if search, ok := a.WebSearchFallbackTool(); ok && !slices.ContainsFunc(all, func(t tools.Tool) bool { return t.Def.Function.Name == search.Def.Function.Name }) {
 		all = append(all, search)
 	}
-	return a.withoutMemoryTools(a.modeTools(a.withProcessToolLocked(all)))
+	return a.readOnlyTools(a.withoutMemoryTools(a.modeTools(a.withProcessToolLocked(all))))
 }
 
 // WebSearchFallbackTool returns the web_search tool when this turn asks for web
@@ -776,6 +790,9 @@ func (a *Agent) turnPending(ctx context.Context, input string, parts []ai.Conten
 		PromptContext: a.todoContext(), PromptSnapshots: a.contextSnapshots()}
 	if backgroundNotice(ctx) {
 		userMessage.Authored, userMessage.Origin = false, ai.OriginBackground
+		userMessage.ChildReports = turnChildReports(ctx)
+	} else if delegatedTask(ctx) {
+		userMessage.Authored, userMessage.Origin = false, ai.OriginDelegated
 	}
 	if snapshot, ok := turnSnapshot(ctx); ok {
 		userMessage.PromptSnapshots = append(userMessage.PromptSnapshots, snapshot)
@@ -786,7 +803,7 @@ func (a *Agent) turnPending(ctx context.Context, input string, parts []ai.Conten
 	hookSnapshot := promptHookSnapshot(promptHook.AdditionalContext)
 	// The snapshot and the notice mark belong to this turn only; subagents, workflow
 	// agents and background tasks started by its tools inherit ctx and must not get them.
-	ctx = withoutBackgroundNotice(withoutTurnSnapshot(ctx))
+	ctx = withoutTurnChildReports(withoutDelegatedTask(withoutBackgroundNotice(withoutTurnSnapshot(ctx))))
 	if resumeID != "" {
 		userMessage.ID = resumeID
 	}

@@ -56,7 +56,7 @@ func TestSlashCommandCatalogListsDesktopBuiltinsAndTemplates(t *testing.T) {
 		names = append(names, command.Kind+":"+command.Name)
 		byName[command.Name] = command
 	}
-	want := "action:goal,action:loop,action:plan,action:compact,action:model,action:rewind,prompt:init,prompt:review,prompt:deploy"
+	want := "action:goal,action:loop,action:plan,action:compact,action:model,action:rewind,action:child,prompt:init,prompt:review,prompt:deploy"
 	if got := strings.Join(names, ","); got != want {
 		t.Fatalf("catalog:\n got %s\nwant %s", got, want)
 	}

@@ -75,6 +75,7 @@ func (a *Agent) newSub(o SubModel) *Agent {
 	sub.Provider = o.Provider
 	sub.Vision = o.Vision
 	sub.planMode = a.planMode
+	sub.readOnly = a.readOnly
 	if a.files != nil {
 		sub.files = a.files
 	}

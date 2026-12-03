@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 
@@ -150,7 +151,21 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 	// Normalize after model selection so model-specific tools and MCP filters are current.
 	options, err := s.normalizeSessionRunOptions(rt, in.Options, rt.agent.WorkingDir)
 	if err != nil {
-		return fail(400, err.Error())
+		// Kept as is: wake runs look for unavailableToolError.
+		return protocol.RunAccepted{}, http.StatusBadRequest, err
+	}
+	// Every run starts here (user, wake, goal, cron, queue, delegated, child
+	// report, resume), so a read-only role applies to all of them. Its access is
+	// read from the session now; a session whose role cannot be read does not run.
+	role, err := s.sessionRole(rt.id)
+	if err != nil {
+		log.Printf("backend: read the role of %s: %v", rt.id, err)
+		return fail(http.StatusInternalServerError, "the session's role could not be read")
+	}
+	options.ReadOnlyRole = role.ReadOnly()
+	if !userRun(ctx) {
+		// Only the user's own message names roles.
+		options.ReferencedRoles = nil
 	}
 	in.Options = &options
 	runPolicy, err := s.runSandboxPolicy(rt.agent.SandboxPolicy, rt.agent.WorkingDir, options)
@@ -176,6 +191,9 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 	}
 	if runtimePromptRun(ctx) && in.ResumeMessageID == "" {
 		user.Origin = ai.OriginBackground
+		user.ChildReports = childReportRefs(childReportRunReports(ctx))
+	} else if isDelegatedRun(ctx) && in.ResumeMessageID == "" {
+		user.Origin = ai.OriginDelegated
 	}
 	rollback := func() {}
 	if admit != nil {
@@ -187,12 +205,27 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 			rollback = undo
 		}
 	}
+	// A user run replaces the named roles before it is accepted, so no later
+	// run can use the previous message's.
+	undoNamed, err := s.recordNamedRolesLocked(ctx, rt, options)
+	if err != nil {
+		rollback()
+		return fail(http.StatusInternalServerError, err.Error())
+	}
+	if undoNamed != nil {
+		undoAdmit := rollback
+		rollback = func() { undoNamed(); undoAdmit() }
+	}
 	runID := newRunID()
 	// Stopping the run cancels with context.Canceled; the run's own end cancels
 	// with tools.ErrTurnEnded, which background work the turn started outlives.
 	runCtx, cancelRun := context.WithCancelCause(ctx)
 	cancel := func() { cancelRun(context.Canceled) }
 	rt.runID, rt.runDone, rt.cancel, rt.interruptRun = runID, false, cancel, cancelRun
+	rt.childReportRunID = ""
+	if isChildReportRun(ctx) {
+		rt.childReportRunID = runID
+	}
 	rt.checkpoint = newCheckpointCapture(s.eventDir, rt.id, runID, in.TurnID)
 	abort := func(err error) (protocol.RunAccepted, int, error) {
 		cancel()
@@ -216,6 +249,9 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 	}
 	rt.runLease, leaseHanded = lease, true
 	rt.noteRunAcceptedLocked(ctx, in)
+	s.recordLastRunLocked(ctx, rt, in)
+	s.releaseChildReportRunsLocked(ctx, rt)
+	s.noteRunStateChanged(rt)
 	rt.leases.Add(1)
 	rt.runWorkers.Add(1)
 	go func() {
@@ -232,6 +268,8 @@ func (s *Server) startCanonicalRunWith(ctx context.Context, rt *runtimeSession, 
 		// next turn once no user work is waiting.
 		s.dispatchWakesLocked(rt)
 		rt.mu.Unlock()
+		// Reports that arrived after the run's last tool boundary.
+		s.background.Go(func() { s.deliverChildReports(rt.id) })
 	}()
 	return protocol.RunAccepted{Version: protocol.Version, ConversationID: rt.id, RunID: runID, AcceptedSeq: acceptedSeq}, http.StatusAccepted, nil
 }

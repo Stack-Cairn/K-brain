@@ -23,6 +23,44 @@ func planToolAllowed(name string) bool {
 	}
 }
 
+// ReadOnlyToolAllowed lists the tools a read-only session may use. It is
+// stricter than plan mode's list: no todo list and no ExitPlanMode. MCP,
+// plugin, host tools, subagent and StartSession are never in it. It matches
+// names only, so callers must keep client tools (which may take any free
+// name) away from a read-only agent; the backend drops them by source.
+func ReadOnlyToolAllowed(name string) bool {
+	switch name {
+	case "read", "grep", "glob", "list", "web_fetch", "web_search", "lsp", "question", "Read", "Image", "List", "Glob", "Grep", "AskUserQuestion", tools.ReadConversationToolName:
+		return true
+	default:
+		return false
+	}
+}
+
+// SetReadOnly limits the agent's tools to ReadOnlyToolAllowed until cleared.
+func (a *Agent) SetReadOnly(enabled bool) {
+	if a.readOnly != nil {
+		a.readOnly.Store(enabled)
+	}
+}
+
+// ReadOnly reports whether SetReadOnly is in effect.
+func (a *Agent) ReadOnly() bool { return a.readOnly != nil && a.readOnly.Load() }
+
+// readOnlyTools drops what a read-only agent may not use.
+func (a *Agent) readOnlyTools(all []tools.Tool) []tools.Tool {
+	if !a.ReadOnly() {
+		return all
+	}
+	out := make([]tools.Tool, 0, len(all))
+	for _, tool := range all {
+		if ReadOnlyToolAllowed(tool.Def.Function.Name) {
+			out = append(out, tool)
+		}
+	}
+	return out
+}
+
 func (a *Agent) modeTools(all []tools.Tool) []tools.Tool {
 	out := make([]tools.Tool, 0, len(all))
 	for _, tool := range all {

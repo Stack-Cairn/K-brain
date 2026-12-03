@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +57,7 @@ type Options struct {
 	FilesystemRoots      []string
 	Settings             *SettingsStore
 	Prompts              *resources.PromptStore
+	Roles                *resources.RoleStore // /v1/roles and role_id; nil answers 501
 	MemoryRoot           string
 	MemoryStore          *memory.Store
 	MemoryRuntimeFactory MemoryRuntimeFactory
@@ -95,6 +97,7 @@ type Server struct {
 	settings             *SettingsStore
 	usage                *ProviderUsageService
 	prompts              *resources.PromptStore
+	roles                *resources.RoleStore
 	eventDir             string
 	mcpApprovals         mcpApprovals
 	permissionDir        string
@@ -137,6 +140,10 @@ type Server struct {
 	snapshots           map[string]sessionHTTPSnapshot
 	snapshotBuilders    int
 	snapshotBuildCancel context.CancelFunc
+	// startingChildren holds the child sessions StartSession has created and
+	// whose delegated run has not started yet; their running delegation is
+	// not stale.
+	startingChildren sync.Map
 	// background tracks the server's own goroutines that are not runs (wake
 	// dispatch, deferred event writes); Close waits for them.
 	background goGroup
@@ -263,6 +270,12 @@ type runtimeSession struct {
 	// subagents tracks this runtime's subagents; see subagents.go.
 	subagentMu sync.Mutex
 	subagents  map[string]*liveSubagent
+	// childStart serializes StartSession's count, create and start in this
+	// session, so parallel calls cannot all pass the running-children limit.
+	childStart sync.Mutex
+	// childReportRunID is the run id when the current run is a child report
+	// run (see child_reports.go); guarded by mu.
+	childReportRunID string
 }
 
 func New(opts Options) (*Server, error) {
@@ -307,7 +320,7 @@ func New(opts Options) (*Server, error) {
 		image:           opts.Image,
 		filesystemRoots: append([]string(nil), opts.FilesystemRoots...),
 		store:           opts.Store, factory: opts.Factory, token: opts.Token, models: append([]protocol.ModelRef(nil), opts.Models...),
-		settings: opts.Settings, usage: NewProviderUsageService(opts.Settings), prompts: opts.Prompts,
+		settings: opts.Settings, usage: NewProviderUsageService(opts.Settings), prompts: opts.Prompts, roles: opts.Roles,
 		eventDir: opts.EventDir, permissionDir: opts.PermissionRulesDir, sandboxMasked: append([]string(nil), opts.SandboxMasked...), sandboxEnvKeep: append([]string(nil), opts.SandboxEnvKeep...), defaultCWD: opts.DefaultCWD, memoryStore: memoryStore, questionWait: opts.QuestionTimeout, memoryRuntimeFactory: opts.MemoryRuntimeFactory, cron: cron, hookStore: hookStore, hookRunner: NewBackendHookRunner(hookStore), mcp: opts.MCP, sessions: make(map[string]*runtimeSession), snapshots: make(map[string]sessionHTTPSnapshot),
 		build: opts.Build, ssh: sshmgr.New(sshHosts, sshmgr.Options{}), plugins: opts.Plugins,
 	}
@@ -556,6 +569,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/prompts") {
 		s.handlePrompts(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/roles" || strings.HasPrefix(r.URL.Path, "/v1/roles/") {
+		s.handleRoles(w, r)
 		return
 	}
 	if r.URL.Path == "/v1/trust" {
@@ -833,13 +850,21 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
+	role, roleModel, status, err := s.resolveCreateRole(strings.TrimSpace(in.RoleID))
+	if err != nil {
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	if roleModel != nil {
+		// The role's model wins; the returned view names the model used.
+		in.Model = *roleModel
+	}
 	if strings.TrimSpace(in.Model.Model) == "" {
 		writeJSONError(w, http.StatusBadRequest, "model.model is required")
 		return
 	}
-	id, err := s.store.Create(cwd, in.Model.Model, in.Model.Provider)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	id, cwd, ok := s.createSessionInStore(w, in, cwd, role)
+	if !ok {
 		return
 	}
 	if len(in.Messages) > 0 {
@@ -937,11 +962,17 @@ func (s *Server) sessionViewLocked(rt *runtimeSession) (protocol.Session, error)
 }
 
 func (s *Server) sessionSnapshotView(rt *runtimeSession, snap session.HistorySnapshot) (protocol.Session, error) {
-	out := protocol.Session{SessionSummary: summary(snap.Meta, len(snap.Messages)), LastSeq: rt.nextSeq, Revision: snap.Revision, Messages: []protocol.Message{}}
+	out := protocol.Session{SessionSummary: s.sessionSummary(snap.Meta, len(snap.Messages)), LastSeq: rt.nextSeq, Revision: snap.Revision, Messages: []protocol.Message{}}
 	out.CreatedAt = snap.CreatedAt
 	if run, busy := s.store.ExternalRun(rt.id); busy {
 		out.ExternalRun = externalRunView(&run)
+	} else {
+		// The caller holds rt.mu.
+		out.ActiveRun = rt.activeRunLocked()
 	}
+	out.SessionSummary = s.withDelegationState(out.SessionSummary)
+	// The snapshot is read from the transcript; the reports live beside it.
+	out.PendingChildReports = s.pendingChildReportsView(rt.id)
 	for _, msg := range snap.Messages {
 		out.Messages = append(out.Messages, protocol.FromAIMessage(msg))
 	}
@@ -970,6 +1001,11 @@ func summary(meta session.Meta, count int) protocol.SessionSummary {
 	// Subagent sessions reuse ForkedFrom for their parent; that is not a user-visible branch.
 	if meta.TaskID == "" {
 		out.ForkedFrom, out.ForkSeq = meta.ForkedFrom, meta.ForkSeq
+		out.ParentSessionID, out.Origin = meta.ParentSessionID, meta.Origin
+		out.Delegation = delegationView(meta.Delegation)
+		out.PendingChildReports = protocol.FromAIChildReports(meta.PendingChildReports)
+		out.ChildReportsHeld = meta.ChildReportsHeld
+		out.Role = roleView(meta.Role)
 	}
 	return out
 }
@@ -1333,6 +1369,8 @@ func (s *Server) loadRuntime(id string, model protocol.ModelRef, cwd string) (*r
 	s.sessions[id] = rt
 	s.mu.Unlock()
 	adopted = true
+	// Catch up on reports a restart or another process left behind.
+	s.background.Go(func() { s.recoverChildReports(id) })
 	return rt, nil
 }
 
@@ -1564,8 +1602,21 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request, id string) {
 func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(), runID string, in protocol.PromptRequest, options protocol.RunOptions, sandboxPolicy *sandbox.Policy) {
 	progress := &runProgress{started: time.Now(), publish: rt.publish}
 	progress.phase("preparing")
+	// A read-only role gets no client tools at all: they run on the client
+	// without the gate, and their names may match the read-only list.
+	clientDefs := options.ClientTools
+	if options.ReadOnlyRole {
+		clientDefs = nil
+	}
 	rt.mu.Lock()
-	restoreRunOptions := applyRunOptionsWith(rt.agent, options, s.withReadConversationTool(s.withSSHManagerTool(s.clientTools(rt, options.ClientTools), rt.agent.WorkingDir, options), options))
+	extra := s.withSSHManagerTool(s.clientTools(rt, clientDefs), rt.agent.WorkingDir, options)
+	extra = s.withSessionReadConversationTool(extra, rt.id, options)
+	extra, hasRoster := s.withStartSessionToolIn(ctx, extra, rt, runID, in, options)
+	restoreRunOptions := applyRunOptionsWith(rt.agent, options, extra)
+	if options.AgentRoles && userRun(ctx) && requestsRoleDispatch(in, options.ReferencedRoles) {
+		rt.agent.RunTools = slices.DeleteFunc(rt.agent.RunTools, func(t tools.Tool) bool { return t.Def.Function.Name == "subagent" })
+	}
+	canAssignRole := hasRoster && offersTool(rt.agent.RunTools, StartSessionToolName)
 	rt.mu.Unlock()
 	defer func() {
 		rt.mu.Lock()
@@ -1587,6 +1638,7 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 		rt.changed = make(chan struct{})
 		close(old)
 		rt.mu.Unlock()
+		s.noteRunStateChanged(rt)
 	}()
 	message := protocol.Message{Role: protocol.RoleUser}
 	if in.Prompt != "" {
@@ -1594,7 +1646,16 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	}
 	message.Content = append(message.Content, in.Content...)
 	converted, _ := message.ToAIMessage()
-	reviewer := s.newRunReviewer(ctx, rt, in.Prompt, options.PermissionMode, options.ReviewScope, options.Reasoning)
+	intent := in.Prompt
+	if isChildReportRun(ctx) {
+		// The prompt is the children's own output, never the user's intent.
+		intent = childReportRunIntent
+	}
+	reviewer := s.newRunReviewer(ctx, rt, intent, options.PermissionMode, options.ReviewScope, options.Reasoning)
+	if isChildReportRun(ctx) {
+		// Child output is in context from the start: no action is AI-approved.
+		reviewer.Taint()
+	}
 	// Loop and cron workers rebuild rt.agent under rt.mu; read it the same way.
 	rt.mu.Lock()
 	workingDir := rt.agent.WorkingDir
@@ -1765,7 +1826,13 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	ctx = tools.WithSkillReadRoots(ctx, runReadRoots(s.store, rt.id, rt.agent.WorkingDir))
 	ctx = tools.WithGate(ctx, gate)
 	if reviewer != nil {
-		ctx = tools.WithReview(ctx, reviewer.Hooks(gate))
+		hooks := reviewer.Hooks(gate)
+		if options.ChildSessions {
+			hooks = withoutStartSessionReview(hooks, func(callCtx context.Context, args json.RawMessage) bool {
+				return s.startSessionAsksUser(callCtx, rt, options, args)
+			})
+		}
+		ctx = tools.WithReview(ctx, hooks)
 	}
 	ctx = tools.WithAsk(ctx, func(questionCtx context.Context, req tools.AskRequest) ([]tools.AskAnswer, bool) {
 		if isUnattendedRun(questionCtx) {
@@ -1832,12 +1899,28 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 			ctx = agent.WithUserMessageID(ctx, messageID)
 		}
 		ctx = tools.WithFileMutationObserver(ctx, capture.capture)
+	}
+	delegated := isDelegatedRun(ctx)
+	carried := childReportRunReports(ctx)
+	if capture != nil || delegated || len(carried) > 0 {
 		ctx = agent.WithUserMessageObserver(ctx, func(message ai.Message) error {
-			capture.mu.Lock()
-			if capture.turnID == "" {
-				capture.turnID = message.ID
+			if capture != nil {
+				capture.mu.Lock()
+				if capture.turnID == "" {
+					capture.turnID = message.ID
+				}
+				capture.mu.Unlock()
 			}
-			capture.mu.Unlock()
+			if delegated {
+				// Save the task at once: a new child session is listed only once it
+				// has a message, and its first step may wait on the user.
+				rt.saveRunStep()
+			}
+			if len(carried) > 0 {
+				// The reports leave the queue once the message carrying them is saved.
+				rt.saveRunStep()
+				s.removeDeliveredReports(rt.id, carried)
+			}
 			return nil
 		})
 	}
@@ -1880,12 +1963,39 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	}, OnToolOutput: toolOutput.update, OnUsage: func(u ai.Usage) {
 		_, _ = rt.publish(protocol.EventUsage, protocol.Usage{InputTokens: u.PromptTokens, OutputTokens: u.CompletionTokens, CachedTokens: u.Cached(), CacheWriteTokens: u.CacheWrite()}, "")
 	}}
-	ev = agent.FanIn(rt.recorder.Events(), ev, agent.Events{AtToolBoundary: rt.saveRunStep})
+	ev = agent.FanIn(rt.recorder.Events(), ev, agent.Events{AtToolBoundary: func() {
+		// Reports from child sessions join the turn before its next request.
+		if s.foldChildReports(rt, carried) {
+			// Untrusted child output is now in context: later actions need a person.
+			reviewer.Taint()
+		}
+		rt.saveRunStep()
+	}})
 	var previews *previewTracker
 	if options.HTMLPreviews {
 		previews = newPreviewTracker(s, rt)
 		ctx = agent.WithPromptAddition(ctx, htmlPreviewHint)
 		ev = agent.FanIn(ev, agent.Events{OnText: previews.onText, OnToolStart: previews.onToolStart, OnToolResult: func(id, _ string, result tools.Result) { previews.onToolResult(id, result) }})
+	}
+	// Parent and child sessions are named for this run only, not saved to history.
+	if note := s.familyNote(rt); note != "" {
+		ctx = agent.WithPromptAddition(ctx, note)
+	}
+	// The role's prompt joins every run the same way, after the family note.
+	// A role that cannot be read here was readable at acceptance (which
+	// refuses otherwise); the tools stay limited by options.ReadOnlyRole.
+	if role, err := s.sessionRole(rt.id); err == nil {
+		ctx = agent.WithPromptAddition(ctx, roleNote(role))
+	}
+	// Roles the user named in this message, for runs that can open them.
+	if options.AgentRoles && !canAssignRole {
+		ctx = agent.WithPromptAddition(ctx, "\n\nRole assignment is unavailable in this run. If asked to delegate to a role, explain the limitation. A private subagent cannot fulfill that request.")
+	}
+	if canAssignRole {
+		ctx = agent.WithPromptAddition(ctx, roleDispatchNote)
+		if note := s.namedRolesNote(options.ReferencedRoles); note != "" {
+			ctx = agent.WithPromptAddition(ctx, note)
+		}
 	}
 	if in.ResumeMessageID != "" {
 		// Resuming a prompt whose run was stopped before any reply replaces
@@ -1904,9 +2014,20 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	if in.ResumeMessageID != "" {
 		_, err = rt.agent.ContinueUser(ctx, in.ResumeMessageID, ev)
 	} else {
+		// Reports waiting for this session come before the run's own message;
+		// a resumed run keeps its message last and takes them later.
+		if s.foldChildReports(rt, carried) {
+			// Same as at a tool boundary: child output is in context.
+			reviewer.Taint()
+		}
 		turnCtx := ctx
 		if runtimePromptRun(ctx) {
 			turnCtx = agent.WithBackgroundNotice(ctx)
+			if len(carried) > 0 {
+				turnCtx = agent.WithTurnChildReports(turnCtx, session.ChildReportRefs(carried))
+			}
+		} else if delegated {
+			turnCtx = agent.WithDelegatedTask(ctx)
 		}
 		_, err = rt.agent.TurnParts(turnCtx, converted.Content, converted.Parts, ev)
 	}
@@ -1989,6 +2110,11 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 		}
 	}
 	finish := func(kind string, terminal protocol.RunTerminal) {
+		// Before the terminal event, so a client that sees it reads the new state.
+		s.finishDelegatedRun(ctx, rt, in.ClientRequestID)
+		// The report goes to the parent before the terminal event too, so the
+		// event names the parent run it started (parent_run).
+		terminal.ParentRun = s.reportChildRun(ctx, rt, in, terminal, assistantCount)
 		_, publishErr := rt.publish(kind, terminal, "")
 		rt.mu.Lock()
 		defer rt.mu.Unlock()
@@ -2063,10 +2189,14 @@ func permissionPreview(p *tools.EditPreview) *protocol.PermissionPreview {
 // grants the session, labelling allow_once accordingly.
 // permissionPrompt carries what a prompt can remember: the suggested rules, the
 // project root they resolve against, and whether remembered rules may settle it.
+// options and detail replace the default allow/reject answers and add
+// tool-specific content (StartSession).
 type permissionPrompt struct {
 	suggestion *protocol.PermissionSuggestion
 	root       string
 	settleable bool
+	options    []protocol.PermissionOption
+	detail     *protocol.PermissionDetail
 }
 
 func (s *Server) waitPermission(rt *runtimeSession, runID string, req tools.GateRequest, sessionGrant bool, ctx context.Context, prompt permissionPrompt) (tools.GateDecision, string) {
@@ -2080,9 +2210,12 @@ func (s *Server) waitPermission(rt *runtimeSession, runID string, req tools.Gate
 	if prompt.suggestion != nil {
 		options = append(options, protocol.PermissionOption{ID: "allow_always", Label: "Allow and remember", Kind: "allow_always"})
 	}
+	if prompt.options != nil {
+		options = append([]protocol.PermissionOption(nil), prompt.options...)
+	}
 	gateReq := req
 	gateReq.Context = nil
-	p := &permissionWaiter{request: protocol.PermissionRequest{PermissionID: id, Tool: req.Tool, Command: req.Command, Shell: req.Shell, Rule: req.Rule, Description: req.Description, Options: options, Suggestion: prompt.suggestion, Scope: scope, ToolCallID: tools.ToolCallID(ctx), Preview: permissionPreview(req.Preview)}, result: make(chan tools.GateDecision, 1), reason: make(chan string, 1), gate: gateReq, root: prompt.root, ruleSettleable: prompt.settleable && !sessionGrant}
+	p := &permissionWaiter{request: protocol.PermissionRequest{PermissionID: id, Tool: req.Tool, Command: req.Command, Shell: req.Shell, Rule: req.Rule, Description: req.Description, Options: options, Suggestion: prompt.suggestion, Scope: scope, ToolCallID: tools.ToolCallID(ctx), Preview: permissionPreview(req.Preview), Detail: prompt.detail}, result: make(chan tools.GateDecision, 1), reason: make(chan string, 1), gate: gateReq, root: prompt.root, ruleSettleable: prompt.settleable && !sessionGrant}
 	rt.mu.Lock()
 	_, _, rememberable := computerApprovalRule(req.Command)
 	if sessionGrant && rememberable && rt.computerAllowAll {
@@ -2096,9 +2229,15 @@ func (s *Server) waitPermission(rt *runtimeSession, runID string, req tools.Gate
 	}
 	rt.mu.Unlock()
 	if err != nil {
-		return tools.GateReject, "publish permission request: " + err.Error()
+		return tools.GateReject, errPublishPermissionPrefix + err.Error()
 	}
-	defer func() { rt.mu.Lock(); delete(rt.permissions, id); rt.mu.Unlock() }()
+	s.noteRunStateChanged(rt)
+	defer func() {
+		rt.mu.Lock()
+		delete(rt.permissions, id)
+		rt.mu.Unlock()
+		s.noteRunStateChanged(rt)
+	}()
 	select {
 	case d := <-p.result:
 		reason := ""
@@ -2237,7 +2376,18 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request, id, run strin
 	// Stopping a turn the backend started on its own also keeps it from starting
 	// another until someone else starts a run.
 	rt.holdWakesLocked(true, false)
+	reportRun := rt.childReportRunID == run
+	// The user stopped the work: roles named for it open no more children.
+	if s.store != nil {
+		if _, err := s.store.SetNamedRoles(rt.id, nil); err != nil && !errors.Is(err, session.ErrNotFound) {
+			log.Printf("backend: clear named roles of %s: %v", rt.id, err)
+		}
+	}
 	rt.mu.Unlock()
+	if reportRun {
+		// Held before the run ends, so its end does not start another.
+		s.holdChildReportRuns(id)
+	}
 	cancel()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -2251,7 +2401,16 @@ func (s *Server) closeSession(w http.ResponseWriter, r *http.Request, id string)
 	rt.mu.Lock()
 	// A closed session does not wake itself; the next run reopens delivery.
 	rt.holdWakesLocked(false, true)
+	if rt.cancel != nil && rt.childReportRunID != "" && rt.childReportRunID == rt.runID {
+		s.holdChildReportRuns(id)
+	}
 	if rt.cancel != nil {
+		// Closing stops the run like a cancel: named roles open no more children.
+		if s.store != nil {
+			if _, err := s.store.SetNamedRoles(rt.id, nil); err != nil && !errors.Is(err, session.ErrNotFound) {
+				log.Printf("backend: clear named roles of %s: %v", rt.id, err)
+			}
+		}
 		rt.cancel()
 	}
 	// Background subagents outlive their turn, not the session: closing ends them.

@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -34,6 +36,10 @@ type summaryEntry struct {
 	count   int
 	// external 非空表示另一个进程（kn 或另一个 backend）正在这个会话里运行回合。
 	external *ExternalRun
+	// reports is the child_reports.json version meta.PendingChildReports was read from.
+	reports fileStamp
+	// role is the role.json version meta.Role was read from.
+	role fileStamp
 }
 
 type summaryChangeEntry struct {
@@ -117,6 +123,8 @@ type sessionFile struct {
 	path    string
 	size    int64
 	modTime time.Time
+	reports fileStamp
+	role    fileStamp
 }
 
 func cloneSummaryUsage(usage ai.Usage) ai.Usage {
@@ -143,7 +151,28 @@ func cloneMeta(meta Meta) Meta {
 			meta.ModelUsage[key] = cloneSummaryUsage(usage)
 		}
 	}
+	if meta.Delegation != nil {
+		delegation := *meta.Delegation
+		meta.Delegation = &delegation
+	}
+	if meta.LastRun != nil {
+		lastRun := *meta.LastRun
+		lastRun.Options = append(json.RawMessage(nil), lastRun.Options...)
+		meta.LastRun = &lastRun
+	}
+	meta.PendingChildReports = slices.Clone(meta.PendingChildReports)
+	meta.Role = cloneRole(meta.Role)
+	meta.NamedRoles = slices.Clone(meta.NamedRoles)
 	return meta
+}
+
+// delegationEqual compares the delegation fields a summary shows.
+func delegationEqual(left, right *Delegation) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.Initiation == right.Initiation && left.Reason == right.Reason && left.State == right.State &&
+		left.ParentRunID == right.ParentRunID && left.ParentToolCall == right.ParentToolCall && left.ClientRequestID == right.ClientRequestID
 }
 
 func summaryListed(entry summaryEntry) bool {
@@ -164,6 +193,12 @@ func summaryProjectionEqual(left, right summaryEntry) bool {
 		left.meta.ForkedFrom == right.meta.ForkedFrom &&
 		left.meta.ForkSeq == right.meta.ForkSeq &&
 		left.meta.TaskID == right.meta.TaskID &&
+		left.meta.ParentSessionID == right.meta.ParentSessionID &&
+		left.meta.Origin == right.meta.Origin &&
+		delegationEqual(left.meta.Delegation, right.meta.Delegation) &&
+		left.meta.ChildReportsHeld == right.meta.ChildReportsHeld &&
+		childReportRefsEqual(left.meta.PendingChildReports, right.meta.PendingChildReports) &&
+		roleEqual(left.meta.Role, right.meta.Role) &&
 		left.count == right.count &&
 		externalRunEqual(left.external, right.external)
 }
@@ -225,7 +260,7 @@ func (s *Store) scanSessionFiles() ([]sessionFile, error) {
 			return fmt.Errorf("session id %q is ambiguous", id)
 		}
 		seen[id] = true
-		files = append(files, sessionFile{id: id, path: path, size: info.Size(), modTime: info.ModTime()})
+		files = append(files, sessionFile{id: id, path: path, size: info.Size(), modTime: info.ModTime(), reports: statFile(childReportsPathOf(path)), role: statFile(roleFilePathOf(path))})
 		return nil
 	}
 	for _, entry := range entries {
@@ -269,7 +304,9 @@ func (s *Store) readStableSummary(ctx context.Context, file sessionFile) (summar
 			return summaryEntry{}, err
 		}
 		if info.Mode().IsRegular() && info.Size() == current.size && info.ModTime().Equal(current.modTime) {
-			return summaryEntry{path: current.path, size: current.size, modTime: current.modTime, meta: cloneMeta(data.Meta), count: len(data.Messages)}, nil
+			meta := cloneMeta(data.Meta)
+			meta.PendingChildReports = pendingChildReportRefs(current.path)
+			return summaryEntry{path: current.path, size: current.size, modTime: current.modTime, meta: meta, count: len(data.Messages), reports: file.reports, role: file.role}, nil
 		}
 		current.size, current.modTime = info.Size(), info.ModTime()
 	}
@@ -320,7 +357,13 @@ func (s *Store) syncSummariesLocked(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if cached, ok := s.summaries.entries[file.id]; ok && cached.path == file.path && cached.size == file.size && cached.modTime.Equal(file.modTime) {
+		if cached, ok := s.summaries.entries[file.id]; ok && cached.path == file.path && cached.size == file.size && cached.modTime.Equal(file.modTime) && cached.role.equal(file.role) {
+			if !cached.reports.equal(file.reports) {
+				// Only the pending child reports changed (possibly in another process).
+				cached.meta = cloneMeta(cached.meta)
+				cached.meta.PendingChildReports = pendingChildReportRefs(file.path)
+				cached.reports = file.reports
+			}
 			next[file.id] = cached
 			continue
 		}
@@ -344,12 +387,17 @@ func (s *Store) syncSummariesLocked(ctx context.Context) error {
 		}
 	}
 	sort.Strings(ids)
+	gone := map[string]bool{}
 	for _, id := range ids {
 		before, hadBefore := old[id]
 		after, hasAfter := next[id]
 		s.recordSummaryChangeLocked(id, before, hadBefore, after, hasAfter)
+		if hadBefore && !hasAfter {
+			gone[id] = true
+		}
 	}
 	s.summaries.entries = next
+	s.republishDescendantsLocked(gone)
 	s.summaries.scanErr = nil
 	s.summaries.dirty = false
 	now := time.Now()
@@ -511,7 +559,14 @@ func (s *Store) updateSummaryAfterWriteLocked(data *sessionData, path string) er
 		return nil
 	}
 	before, hadBefore := s.summaries.entries[data.Meta.ID]
-	after := summaryEntry{path: path, size: info.Size(), modTime: info.ModTime(), meta: cloneMeta(data.Meta), count: len(data.Messages), external: before.external}
+	after := summaryEntry{path: path, size: info.Size(), modTime: info.ModTime(), meta: cloneMeta(data.Meta), count: len(data.Messages), external: before.external, role: statFile(roleFilePathOf(path))}
+	// The reports live beside the transcript; a transcript write keeps them.
+	if hadBefore && before.path == path {
+		after.meta.PendingChildReports, after.reports = slices.Clone(before.meta.PendingChildReports), before.reports
+	} else {
+		after.reports = statFile(childReportsPathOf(path))
+		after.meta.PendingChildReports = pendingChildReportRefs(path)
+	}
 	s.recordSummaryChangeLocked(data.Meta.ID, before, hadBefore, after, true)
 	s.summaries.entries[data.Meta.ID] = after
 	return nil
@@ -527,6 +582,55 @@ func (s *Store) removeSummaryLocked(id string) {
 	}
 	s.recordSummaryChangeLocked(id, before, true, summaryEntry{}, false)
 	delete(s.summaries.entries, id)
+	s.republishDescendantsLocked(map[string]bool{id: true})
+}
+
+// republishDescendantsLocked records an upsert for every session below a
+// deleted one: its depth changed although its own summary did not.
+func (s *Store) republishDescendantsLocked(gone map[string]bool) {
+	state := s.summaries
+	if state == nil || len(gone) == 0 {
+		return
+	}
+	var ids []string
+	for id, entry := range state.entries {
+		seen := map[string]bool{id: true}
+		for parent := entry.meta.ParentSessionID; parent != "" && !seen[parent]; {
+			if gone[parent] {
+				ids = append(ids, id)
+				break
+			}
+			seen[parent] = true
+			up, ok := state.entries[parent]
+			if !ok {
+				break
+			}
+			parent = up.meta.ParentSessionID
+		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		s.recordSummaryChangeLocked(id, summaryEntry{}, false, state.entries[id], true)
+	}
+}
+
+// RepublishSummary records an upsert for id although its stored summary did
+// not change: the backend adds state the store does not hold (a running turn,
+// a pending prompt) to the summary it serves. A session the change feed does
+// not track yet is skipped; its first write records it.
+func (s *Store) RepublishSummary(id string) error {
+	return s.withLock(func() error {
+		state := s.summaries
+		if state == nil {
+			return nil
+		}
+		entry, ok := state.entries[id]
+		if !ok {
+			return nil
+		}
+		s.recordSummaryChangeLocked(id, summaryEntry{}, false, entry, true)
+		return nil
+	})
 }
 
 func summaryCursor(state *summaryState) SummaryCursor {

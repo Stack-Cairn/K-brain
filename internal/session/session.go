@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -60,6 +61,63 @@ type Meta struct {
 	// import wrote; a different current revision means the session changed in
 	// K-brain after the import. Empty for imports older than this field.
 	ImportRevision string `json:"import_revision,omitempty"`
+	// ParentSessionID is the parent of a child session; Origin says who opened
+	// it. Both are written at creation and never change.
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	Origin          string `json:"origin,omitempty"` // "user" | "model"
+	// Delegation records the task a model handed to this child session; child
+	// sessions the user opened have none.
+	Delegation *Delegation `json:"delegation,omitempty"`
+	// LastRun holds the options of the latest run the user started here.
+	LastRun *LastRunOptions `json:"last_run,omitempty"`
+	// ChildReportsHeld keeps child-session reports from starting a run here:
+	// set when the user stops such a run, cleared by the user's next run.
+	ChildReportsHeld bool `json:"child_reports_held,omitempty"`
+	// PendingChildReports lists the reports waiting in child_reports.json. It
+	// is filled from that file by the summary cache only, never written here.
+	PendingChildReports []ai.ChildReportRef `json:"-"`
+	// Role is the role snapshot taken when the session was created. It never
+	// changes afterwards (write refuses it); edits and deletion in the role
+	// table do not affect it.
+	Role *RoleSnapshot `json:"role,omitempty"`
+	// NamedRoles are the role IDs the latest user message here named that
+	// StartSession has not used yet (see SetNamedRoles and TakeNamedRole).
+	NamedRoles []string `json:"named_roles,omitempty"`
+}
+
+// Delegation states. A delegation is interrupted when its run ended without
+// finishing: the process stopped while it was running, or it never started.
+// It is reported once the run's report is queued for the parent.
+const (
+	DelegationRunning     = "running"
+	DelegationFinished    = "finished"
+	DelegationInterrupted = "interrupted"
+	DelegationReported    = "reported"
+)
+
+// Delegation is the task a model handed to a child session with StartSession.
+type Delegation struct {
+	Brief      string `json:"brief"`
+	Reason     string `json:"reason,omitempty"`
+	Initiation string `json:"initiation"` // "instructed" | "suggested"
+	// ParentRunID and ParentToolCall identify the StartSession call.
+	ParentRunID    string `json:"parent_run_id"`
+	ParentToolCall string `json:"parent_tool_call_id"`
+	// ClientRequestID is the request id of the delegated run.
+	ClientRequestID string `json:"client_request_id"`
+	State           string `json:"state"` // DelegationRunning | DelegationFinished | DelegationInterrupted | DelegationReported
+	// StartedAt is when the child was created. Older files lack it.
+	StartedAt time.Time `json:"started_at,omitzero"`
+}
+
+// LastRunOptions are the request settings of a run, without the parts that
+// belong to one message only (client tools, referenced conversations).
+type LastRunOptions struct {
+	Options     json.RawMessage `json:"options"` // protocol.RunOptions
+	Model       string          `json:"model"`
+	Provider    string          `json:"provider"`
+	HookPolicy  string          `json:"hook_policy,omitempty"`
+	HookScopeID string          `json:"hook_scope_id,omitempty"`
 }
 
 type Task struct {
@@ -143,6 +201,10 @@ type sessionData struct {
 	// baseline 是 readForWrite 读出时的记录版本；write 拿它判断消息有没有被改写。
 	baseline    string
 	hasBaseline bool
+	// stored is set for data read from disk; storedRole is the role it had,
+	// which write keeps (see ErrRoleImmutable).
+	stored     bool
+	storedRole *RoleSnapshot
 }
 
 func newData(meta Meta) *sessionData {
@@ -413,6 +475,12 @@ func (s *Store) all() ([]*sessionData, error) {
 }
 
 func (s *Store) create(d *sessionData) (string, error) {
+	return s.createWith(d, nil)
+}
+
+// createWith is create that calls init once the ID is chosen, before the
+// first write. init may not change the ID or the working directory.
+func (s *Store) createWith(d *sessionData, init func(*Meta)) (string, error) {
 	for {
 		b := make([]byte, 4)
 		if _, err := rand.Read(b); err != nil {
@@ -430,6 +498,11 @@ func (s *Store) create(d *sessionData) (string, error) {
 			continue
 		} else if err != nil {
 			return "", err
+		}
+		if init != nil {
+			id, cwd := d.Meta.ID, d.Meta.CWD
+			init(&d.Meta)
+			d.Meta.ID, d.Meta.CWD = id, cwd
 		}
 		if err := s.write(d); err != nil {
 			_ = os.Remove(dir)
@@ -461,9 +534,16 @@ func projectDir(cwd string) string {
 }
 
 func (s *Store) Create(cwd, model, provider string) (id string, err error) {
+	return s.CreateWith(cwd, model, provider, nil)
+}
+
+// CreateWith is Create that lets init fill the new session's metadata (its
+// role, for one) in the write that creates it. init sees the new ID.
+func (s *Store) CreateWith(cwd, model, provider string, init func(*Meta)) (id string, err error) {
 	err = s.withLock(func() error {
+		d := newData(Meta{CWD: cwd, Model: model, Provider: provider, UpdatedAt: time.Now().UTC()})
 		var e error
-		id, e = s.create(newData(Meta{CWD: cwd, Model: model, Provider: provider, UpdatedAt: time.Now().UTC()}))
+		id, e = s.createWith(d, init)
 		return e
 	})
 	return

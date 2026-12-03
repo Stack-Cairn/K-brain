@@ -84,6 +84,7 @@ func (s *Server) waitElicitation(ctx context.Context, rt *runtimeSession, runID,
 	}
 	rt.elicitations[id] = waiter
 	rt.mu.Unlock()
+	s.noteRunStateChanged(rt)
 
 	timer := time.NewTimer(time.Until(time.UnixMilli(waiter.request.DeadlineAt)))
 	defer timer.Stop()
@@ -93,6 +94,8 @@ func (s *Server) waitElicitation(ctx context.Context, rt *runtimeSession, runID,
 	case <-ctx.Done():
 	}
 	rt.mu.Lock()
+	// Deferred first, so it runs after the delete and the unlock.
+	defer s.noteRunStateChanged(rt)
 	defer rt.mu.Unlock()
 	defer delete(rt.elicitations, id)
 	if waiter.resolution == nil {

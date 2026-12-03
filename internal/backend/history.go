@@ -169,11 +169,11 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	out := protocol.SessionPage{Version: protocol.Version, TotalCount: result.Total, Sessions: []protocol.SessionSummary{}, Epoch: result.Epoch, Revision: strconv.FormatUint(result.Revision, 10)}
 	for i, meta := range result.Sessions {
-		item := summary(meta, result.MessageCounts[i])
+		var external *session.ExternalRun
 		if i < len(result.ExternalRuns) {
-			item.ExternalRun = externalRunView(result.ExternalRuns[i])
+			external = result.ExternalRuns[i]
 		}
-		out.Sessions = append(out.Sessions, item)
+		out.Sessions = append(out.Sessions, s.withRunState(s.sessionSummary(meta, result.MessageCounts[i]), external))
 	}
 	writeJSON(w, 200, out)
 }
@@ -395,24 +395,9 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request, id string
 	}
 	close(rt.changed)
 	rt.changed = make(chan struct{})
-	for _, suffix := range []string{".jsonl", ".runs.json", ".queue.json", ".permission-rules.json"} {
-		if err := os.Remove(filepath.Join(s.eventDir, id+suffix)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			mutationError(w, err)
-			return
-		}
-	}
-	if err := os.RemoveAll(filepath.Join(s.eventDir, "sections", id)); err != nil {
+	if err := s.removeSessionFiles(id); err != nil {
 		mutationError(w, err)
 		return
-	}
-	for _, dir := range []string{s.previewDir(id), s.mcpResultDir(id)} {
-		if dir == "" {
-			continue
-		}
-		if err := os.RemoveAll(dir); err != nil {
-			mutationError(w, err)
-			return
-		}
 	}
 	cursor, cursorErr := s.store.SummaryCursor(r.Context())
 	if cursorErr != nil {
@@ -420,6 +405,29 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request, id string
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "session_id": id, "sync_epoch": cursor.Epoch, "sync_revision": strconv.FormatUint(cursor.Revision, 10)})
+}
+
+// removeSessionFiles removes what the backend keeps for a session beside its
+// transcript: event journal, run records, queue, permission rules, sections,
+// previews and MCP results.
+func (s *Server) removeSessionFiles(id string) error {
+	for _, suffix := range []string{".jsonl", ".runs.json", ".queue.json", ".permission-rules.json"} {
+		if err := os.Remove(filepath.Join(s.eventDir, id+suffix)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(s.eventDir, "sections", id)); err != nil {
+		return err
+	}
+	for _, dir := range []string{s.previewDir(id), s.mcpResultDir(id)} {
+		if dir == "" {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type historyResponse struct {

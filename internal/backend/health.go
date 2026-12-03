@@ -140,6 +140,34 @@ type healthCapabilities struct {
 	// and such a run (only that run) gets the read-only ReadConversation tool for
 	// the persisted history of the referenced sessions.
 	ConversationReferences int `json:"conversation_references"`
+	// ChildSessions is 1 where POST /v1/sessions accepts parent_session_id and
+	// origin "user", session summaries carry parent_session_id, origin and depth,
+	// and runs in a parent or child session may read each other with
+	// ReadConversation without explicit references.
+	ChildSessions int `json:"child_sessions"`
+	// ModelChildSessions is 1 where runs accept options.child_sessions and
+	// child_session_limit and may then get the StartSession tool, permission
+	// requests may carry detail (kind "start_session"), session summaries carry
+	// active_run and delegation, and a delegated task message has origin
+	// "delegated".
+	ModelChildSessions int `json:"model_child_sessions"`
+	// ChildReports is 1 where every run that ends in a child session queues a
+	// report for its parent, a delegated task's report starts a run in an idle
+	// parent, messages carry child_reports, summaries carry
+	// pending_child_reports and child_reports_held, and run terminal events
+	// carry parent_run.
+	ChildReports int `json:"child_reports"`
+	// SessionRoles is 1 where /v1/roles keeps the role table, POST
+	// /v1/sessions accepts role_id, summaries and session views carry role,
+	// every run gets the role's prompt, and a read-only role limits every run
+	// of its session to the read-only tools.
+	SessionRoles int `json:"session_roles"`
+	// AgentRoles is 1 where StartSession takes role (its description lists
+	// the enabled roles), runs accept options.referenced_roles, and a role
+	// the user named can be opened once without asking in that run and the
+	// child report runs before the next user run. Start-session permission
+	// details and results carry role.
+	AgentRoles int `json:"agent_roles"`
 }
 
 // healthRunSandboxV1 describes per-run sandboxing (options.sandbox). Clients
@@ -266,6 +294,11 @@ func (s *Server) health() healthResponse {
 			FilesystemMentionList:       1,
 			HistoryImportPrefixUpdate:   1,
 			ConversationReferences:      1,
+			ChildSessions:               1,
+			ModelChildSessions:          1,
+			ChildReports:                1,
+			SessionRoles:                1,
+			AgentRoles:                  1,
 		},
 		HostBridge: s.hostBridge.status(),
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/Stack-Cairn/K-brain/internal/approval"
 	"github.com/Stack-Cairn/K-brain/internal/permissions"
 	"github.com/Stack-Cairn/K-brain/internal/protocol"
+	"github.com/Stack-Cairn/K-brain/internal/session"
 	"github.com/Stack-Cairn/K-brain/internal/tools"
 )
 
@@ -56,6 +57,12 @@ func (s *Server) ruleSets(sessionID, root string) ([]permissions.RuleSet, error)
 		sets = append(sets, set)
 	}
 	add(permissions.LoadRuleSet(s.sessionRulesPath(sessionID), permissions.ScopeSession))
+	// Inherited deny rules found before a read error still count.
+	inherited, err := s.ancestorDenyRules(sessionID)
+	sets = append(sets, inherited)
+	if err != nil {
+		errs = append(errs, err)
+	}
 	if s.permissionDir != "" {
 		if root != "" {
 			if path, err := permissions.ProjectRulesPathIn(s.permissionDir, root); err == nil {
@@ -67,6 +74,53 @@ func (s *Server) ruleSets(sessionID, root string) ([]permissions.RuleSet, error)
 	return sets, errors.Join(errs...)
 }
 
+// maxInheritedRuleDepth bounds the parent chain whose session deny rules apply.
+const maxInheritedRuleDepth = 3
+
+// ancestorDenyRules collects the session-scope deny rules of sessionID's parent
+// chain, read on every evaluation so a deny added to a parent later still
+// reaches its children. Allow and ask rules stay with their own session.
+func (s *Server) ancestorDenyRules(sessionID string) (permissions.RuleSet, error) {
+	out := permissions.RuleSet{Scope: permissions.ScopeSession}
+	if s.store == nil || !validID(sessionID) {
+		return out, nil
+	}
+	meta, err := s.store.Meta(sessionID)
+	if errors.Is(err, session.ErrNotFound) {
+		// The session's own rules decide; an unknown session has no parents.
+		return out, nil
+	}
+	if err != nil {
+		// Its parents are unknown, so their denies cannot be checked.
+		return out, err
+	}
+	seen := map[string]bool{sessionID: true}
+	var errs []error
+	parent := meta.ParentSessionID
+	for depth := 0; parent != "" && depth < maxInheritedRuleDepth && !seen[parent] && validID(parent); depth++ {
+		seen[parent] = true
+		parentMeta, err := s.store.Meta(parent)
+		if errors.Is(err, session.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
+		set, err := permissions.LoadRuleSet(s.sessionRulesPath(parent), permissions.ScopeSession)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		for _, rule := range set.Rules {
+			if rule.Effect == permissions.Deny {
+				out.Rules = append(out.Rules, rule)
+			}
+		}
+		parent = parentMeta.ParentSessionID
+	}
+	return out, errors.Join(errs...)
+}
+
 // evaluateRules decides a gated call from the remembered rules. When a rules file
 // cannot be read its deny rules cannot be checked, so the call must be asked about.
 //
@@ -74,15 +128,22 @@ func (s *Server) ruleSets(sessionID, root string) ([]permissions.RuleSet, error)
 // off the read-only allowance, and a concrete finding also sets remembered rules
 // aside (a merely cautious review lets them stand). Deny rules always count.
 func (s *Server) evaluateRules(sessionID, root string, req tools.GateRequest) permissions.Decision {
+	decision, _ := s.evaluateRulesWithError(sessionID, root, req)
+	return decision
+}
+
+// evaluateRulesWithError also reports an incomplete ruleset to callers that
+// enforce deny rules themselves, outside the normal permission gate.
+func (s *Server) evaluateRulesWithError(sessionID, root string, req tools.GateRequest) (permissions.Decision, error) {
 	sets, err := s.ruleSets(sessionID, root)
 	decision := permissions.Evaluate(permissions.Request{Tool: req.Tool, Command: req.Command, Shell: req.Shell, Poll: req.Poll, OtherDir: req.OtherDir}, permissions.Options{ProjectRoot: root, AllowReadOnly: approval.ReadOnlyUsable(req.Context)}, sets...)
 	if err != nil && decision.Effect != permissions.Deny {
-		return permissions.Decision{Effect: permissions.Ask}
+		return permissions.Decision{Effect: permissions.Ask}, err
 	}
 	if decision.Effect == permissions.Allow && decision.Source == permissions.SourceRule && !approval.RulesUsable(req.Context) {
-		return permissions.Decision{}
+		return permissions.Decision{}, err
 	}
-	return decision
+	return decision, err
 }
 
 // suggestionFor is what allow_always would remember for req, or nil. The default

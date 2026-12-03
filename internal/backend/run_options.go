@@ -30,6 +30,16 @@ var alwaysKnownTools = map[string]bool{
 	tools.WebSearchToolName: true,
 	"remember":              true,
 	"forget":                true,
+	// StartSession exists only in some runs (options.child_sessions, depth).
+	StartSessionToolName: true,
+}
+
+// unavailableToolError is the normalization error for a tool selection entry
+// naming a tool the run does not have.
+type unavailableToolError struct{ name string }
+
+func (e *unavailableToolError) Error() string {
+	return fmt.Sprintf("options.tools references unavailable tool %q", e.name)
 }
 
 func normalizeRunOptions(in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
@@ -37,23 +47,32 @@ func normalizeRunOptions(in *protocol.RunOptions, cwd string, available []tools.
 }
 
 // normalizeSessionRunOptions normalizes the options of a run in rt. The run gets
-// ReadConversation exactly when withReadConversationTool registers it, so
+// ReadConversation exactly when withSessionReadConversationTool registers it, so
 // validation and registration use the same condition.
 func (s *Server) normalizeSessionRunOptions(rt *runtimeSession, in *protocol.RunOptions, cwd string) (protocol.RunOptions, error) {
-	return normalizeRunOptionsWith(rt.id, s.readsReferencedConversations(), in, cwd, rt.agent.KnownTools())
+	readable := s.readsReferencedConversations()
+	out, err := normalizeRunOptionsWith(rt.id, readable, readable && s.hasConversationFamily(rt.id), in, cwd, rt.agent.KnownTools())
+	if err != nil {
+		return out, err
+	}
+	// A role that is gone or disabled is dropped, not refused: the message
+	// still goes out, without that role's authorization.
+	out.ReferencedRoles = s.usableReferencedRoles(rt.id, out.ReferencedRoles)
+	return out, nil
 }
 
 // normalizeRunOptionsFor normalizes the options of a run in session sessionID, which
 // referenced_conversations may not name (such an entry is dropped).
 func normalizeRunOptionsFor(sessionID string, in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
-	return normalizeRunOptionsWith(sessionID, true, in, cwd, available)
+	return normalizeRunOptionsWith(sessionID, true, false, in, cwd, available)
 }
 
 // normalizeRunOptionsWith also takes whether the server can read referenced
 // conversations. Where it cannot, the references are checked and then dropped:
 // the run has no ReadConversation tool, so a policy naming it is refused as an
-// unknown tool.
-func normalizeRunOptionsWith(sessionID string, readable bool, in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
+// unknown tool. family reports that the session has a parent or child session,
+// which also gives the run ReadConversation.
+func normalizeRunOptionsWith(sessionID string, readable, family bool, in *protocol.RunOptions, cwd string, available []tools.Tool) (protocol.RunOptions, error) {
 	out := protocol.RunOptions{Mode: "agent", Search: "disabled", ApprovalPolicy: "ask"}
 	if in != nil {
 		out = *in
@@ -107,6 +126,13 @@ func normalizeRunOptionsWith(sessionID string, readable bool, in *protocol.RunOp
 	if out.PermissionMode == permissions.Plan {
 		out.PlanModeEnabled = true
 	}
+	if out.ChildSessionLimit < 0 {
+		return protocol.RunOptions{}, fmt.Errorf("options.child_session_limit must not be negative")
+	}
+	if out.PlanModeEnabled {
+		// A planning turn only reads; StartSession would act on the plan.
+		out.ChildSessions = false
+	}
 	if out.Reasoning != "" && !slices.Contains(runReasoning, out.Reasoning) {
 		return protocol.RunOptions{}, fmt.Errorf("options.reasoning is invalid")
 	}
@@ -143,9 +169,26 @@ func normalizeRunOptionsWith(sessionID string, readable bool, in *protocol.RunOp
 		refs = nil
 	}
 	out.ReferencedConversations = refs
-	if len(refs) > 0 {
+	if len(refs) > 0 || family {
 		// The run gets ReadConversation: policies may name it and a client tool may not.
 		available = append(append([]tools.Tool(nil), available...), readConversationToolDef())
+	}
+	if !out.AgentRoles {
+		// A client that cannot show roles names none; the list is ignored.
+		out.ReferencedRoles = nil
+	}
+	roles, err := normalizeReferencedRoles(out.ReferencedRoles)
+	if err != nil {
+		return protocol.RunOptions{}, err
+	}
+	if !out.ChildSessions || out.Mode != "agent" {
+		// No StartSession in this run: naming a role authorizes nothing.
+		roles = nil
+	}
+	out.ReferencedRoles = roles
+	if out.ChildSessions {
+		// The run may get StartSession: policies may name it and a client tool may not.
+		available = append(append([]tools.Tool(nil), available...), startSessionToolDef())
 	}
 	clientTools, err := normalizeClientTools(out.ClientTools, available)
 	if err != nil {
@@ -167,7 +210,7 @@ func normalizeRunOptionsWith(sessionID string, readable bool, in *protocol.RunOp
 			}
 			seen[name] = true
 			if !alwaysKnownTools[name] && !slices.ContainsFunc(available, func(t tools.Tool) bool { return t.Def.Function.Name == name }) {
-				return fmt.Errorf("options.tools references unavailable tool %q", name)
+				return &unavailableToolError{name: name}
 			}
 			return nil
 		}
@@ -244,6 +287,8 @@ func applyRunOptionsWith(a *agent.Agent, options protocol.RunOptions, extra []to
 	if options.Mode == "chat" {
 		available = nil
 	}
+	oldReadOnly := a.ReadOnly()
+	a.SetReadOnly(options.ReadOnlyRole)
 	a.NativeWebSearch = options.Search == "enabled"
 	// Where the model's API cannot search natively, the configured search
 	// service serves the run's web search through the web_search tool, in chat
@@ -252,6 +297,12 @@ func applyRunOptionsWith(a *agent.Agent, options protocol.RunOptions, extra []to
 	if search, ok := a.WebSearchFallbackTool(); ok && (options.Tools == nil || options.Tools.Policies[tools.WebSearchToolName] != "deny") &&
 		!slices.ContainsFunc(available, func(t tools.Tool) bool { return t.Def.Function.Name == tools.WebSearchToolName }) {
 		available = append(available, search)
+	}
+	if options.ReadOnlyRole {
+		// A read-only role offers only the read-only tools, whatever the
+		// options allow. Client tools never get here (executeRun drops
+		// them by source); this filters the other extra tools by name.
+		available = slices.DeleteFunc(available, func(t tools.Tool) bool { return !agent.ReadOnlyToolAllowed(t.Def.Function.Name) })
 	}
 	a.RunTools = available
 	a.RunToolsSet = true
@@ -264,6 +315,7 @@ func applyRunOptionsWith(a *agent.Agent, options protocol.RunOptions, extra []to
 		a.Effort = oldEffort
 		a.NativeWebSearch = oldSearch
 		a.SetPlanMode(oldPlan)
+		a.SetReadOnly(oldReadOnly)
 	}
 }
 
@@ -296,6 +348,9 @@ func exitPlanModeTool() tools.Tool {
 // (a rule or the read-only allowance) counts after explicit per-tool policies.
 const sandboxAllowReason = "confined by the run sandbox"
 
+// readOnlyRoleReason refuses a tool outside the read-only list.
+const readOnlyRoleReason = "this session's role is read-only; this tool is not available"
+
 // sandboxedCommandTools run their command through the run's sandbox policy. In
 // a sandboxed run the OS fence is the boundary for these, so the normal and
 // auto_edit modes stop asking for each command. Deny and ask rules, per-tool
@@ -309,6 +364,11 @@ var sandboxedCommandTools = map[string]bool{
 }
 
 func runToolGate(options protocol.RunOptions, req tools.GateRequest, rules permissions.Decision, ask func(tools.GateRequest) (tools.GateDecision, string)) (tools.GateDecision, string) {
+	// A read-only role comes before everything that could allow a call:
+	// permission modes, per-tool policies, remembered rules and the sandbox.
+	if options.ReadOnlyRole && !agent.ReadOnlyToolAllowed(req.Tool) {
+		return tools.GateReject, readOnlyRoleReason
+	}
 	if (options.PlanModeEnabled || options.PermissionMode == permissions.Plan) && req.Tool != "Read" && req.Tool != "Image" && req.Tool != "List" && req.Tool != "Glob" && req.Tool != "Grep" && req.Tool != "ExitPlanMode" && req.Tool != "read" && req.Tool != "lsp" && req.Tool != "question" && req.Tool != "AskUserQuestion" && req.Tool != "todowrite" && req.Tool != tools.WebSearchToolName && req.Tool != tools.ReadConversationToolName {
 		return tools.GateReject, "plan mode blocks this tool until ExitPlanMode is approved"
 	}
