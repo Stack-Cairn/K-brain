@@ -265,9 +265,15 @@ var (
 		`(?:交给|交給|交办给|交辦給|找|挑|选|選|安排|委派|派给|分派给|调用|調用|使用|让|讓|请|請|开|開)(?:\s|一个|一個|几个|幾個|一些|合适|合適|内置|內置|预设|預設|启用|啟用|的|新)*(?:职位|職位|岗位|崗位|子会话|子會話|(?i:built[- ]in roles?\b))|` +
 			`(?i:\b(?:assign to|delegate to|hand off to|pick|choose|ask|use|open|start)\s+(?:(?:a|an|the|some|suitable|available|enabled|built[- ]in|new|few|several)\s+)*(?:roles?|positions?|child sessions?)\b)`,
 	)
-	privateWorker   = regexp.MustCompile(`(?i:\b(?:sub[- ]?agents?|private workers?)\b)|子代理|子智能体|子智能體`)
+	privateWorker = regexp.MustCompile(`(?i:\b(?:sub[- ]?agents?|private workers?)\b)|子代理|子智能体|子智能體`)
+	// Match only a refusal immediately governing the worker mention. A
+	// negation elsewhere may describe a separate task or its outcome.
+	workerRefusal = regexp.MustCompile(
+		`(?i:\b(?:not|never|don[’']t|avoid|skip|without|no)\s+(?:(?:use|using|ask|asking|call|calling|start|starting|spawn|spawning|delegate to|delegating to)\s+)?(?:(?:a|an|the|any|private)\s+)*)$|` +
+			`(?:不要|不用|不必|无需|無需|禁止|別|别)\s*(?:(?:使用|用|调用|調用|启动|啟動|开|開|让|讓|一个|一個|任何|普通|私有|私人|私下|的)\s*)*$`,
+	)
 	quotedExample   = regexp.MustCompile("(?s:```.*?```|`[^`]*`)|\"[^\"\n]*\"|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』")
-	clauseBreak     = regexp.MustCompile(`[。！？；，.!?;,\n]+`)
+	clauseBreak     = regexp.MustCompile(`[。！？；，.!?;,\n]+|(?i:\bbut\b)|而是|但是|但`)
 	negativeRequest = regexp.MustCompile(`(?i:\b(?:not|never|avoid|skip|don[’']t)\b)|不要|不用|不必|无需|無需|禁止|別|别`)
 )
 
@@ -275,10 +281,12 @@ func requestsRoleDispatch(in protocol.PromptRequest, refs []protocol.ReferencedR
 	role := len(refs) > 0
 	inspect := func(text string) bool {
 		for _, clause := range clauseBreak.Split(quotedExample.ReplaceAllString(text, " "), -1) {
-			// An explicit private-worker reference makes this ambiguous. Keep
-			// both tools available and let the model handle each assignment.
-			if privateWorker.MatchString(clause) {
-				return true
+			previousEnd := 0
+			for _, worker := range privateWorker.FindAllStringIndex(clause, -1) {
+				if !workerRefusal.MatchString(clause[previousEnd:worker[0]]) {
+					return true
+				}
+				previousEnd = worker[1]
 			}
 			if assignment := roleAssignment.FindStringIndex(clause); assignment != nil && !negativeRequest.MatchString(clause[:assignment[0]]) {
 				role = true

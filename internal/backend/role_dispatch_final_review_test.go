@@ -11,6 +11,32 @@ import (
 	"github.com/Stack-Cairn/K-brain/internal/resources"
 )
 
+func TestRoleDispatchReplayAfterRoleDeletion(t *testing.T) {
+	f := newDispatchFixture(t, newDispatchModel())
+	f.addRoles(t)
+	parent := createTestSession(t, f.base)
+	f.setNamed(t, parent.ID, "alpha")
+	args := roleArgs("Review", startSessionInstructed, "alpha")
+	first, err := f.directStart(t, context.Background(), parent.ID, "call-1", nil, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.roles.Delete("alpha", nil); err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := f.directStart(t, context.Background(), parent.ID, "call-1", nil, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodeStartResult(t, replayed)
+	if got.Status != "already_started" || got.SessionID != decodeStartResult(t, first).SessionID || got.Role == nil || got.Role.ID != "alpha" {
+		t.Fatalf("replayed = %+v, first = %s", got, first)
+	}
+	if children := childrenOf(t, f.store, parent.ID); len(children) != 1 {
+		t.Fatalf("children after replay = %d", len(children))
+	}
+}
+
 // Final review of 29df36e.
 
 // POST /v1/sessions/{id}/close stops the active run just like

@@ -3,7 +3,9 @@ package backend
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,6 +115,43 @@ func TestStartSessionPolicyDenyRuleBlocksInstructed(t *testing.T) {
 	driveStartSessionRun(t, backend, base, parent.ID, rejectAll)
 	if children := childrenOf(t, store, parent.ID); len(children) != 0 {
 		t.Fatalf("deny rule %q ignored: child %s opened; results %q", StartSessionToolName, children[0].ID, model.seenResults())
+	}
+}
+
+func TestStartSessionPolicyUnreadableRules(t *testing.T) {
+	for _, initiation := range []string{startSessionInstructed, startSessionSuggested} {
+		t.Run(initiation, func(t *testing.T) {
+			model := newStartSessionModel(startArgs("Review", initiation, "Independent review."))
+			backend, store, base := childSessionFixture(t, model)
+			parent := createTestSession(t, base)
+			addSessionRule(t, base, parent.ID, "Edit", "deny")
+			invalidateRules := func() {
+				t.Helper()
+				if err := os.WriteFile(backend.sessionRulesPath(parent.ID), []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if initiation == startSessionInstructed {
+				invalidateRules()
+			}
+			startRunWithOptions(t, base, parent.ID, "parent-run", &protocol.RunOptions{ChildSessions: true})
+			prompts := driveStartSessionRun(t, backend, base, parent.ID, func(request protocol.PermissionRequest) (string, string) {
+				if initiation != startSessionSuggested || request.Detail == nil || request.Detail.Kind != "start_session" {
+					t.Fatalf("unexpected permission request: %+v", request)
+				}
+				invalidateRules()
+				return "allow_once", ""
+			})
+			if initiation == startSessionSuggested && len(prompts) != 1 {
+				t.Fatalf("suggestion produced %d prompts", len(prompts))
+			}
+			if children := childrenOf(t, store, parent.ID); len(children) != 0 {
+				t.Fatalf("opened %d children with unreadable permission rules", len(children))
+			}
+			if results := model.seenResults(); len(results) != 1 || !strings.Contains(results[0], "could not check permission rules") {
+				t.Fatalf("tool results = %q", results)
+			}
+		})
 	}
 }
 

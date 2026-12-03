@@ -128,15 +128,22 @@ func (s *Server) ancestorDenyRules(sessionID string) (permissions.RuleSet, error
 // off the read-only allowance, and a concrete finding also sets remembered rules
 // aside (a merely cautious review lets them stand). Deny rules always count.
 func (s *Server) evaluateRules(sessionID, root string, req tools.GateRequest) permissions.Decision {
+	decision, _ := s.evaluateRulesWithError(sessionID, root, req)
+	return decision
+}
+
+// evaluateRulesWithError also reports an incomplete ruleset to callers that
+// enforce deny rules themselves, outside the normal permission gate.
+func (s *Server) evaluateRulesWithError(sessionID, root string, req tools.GateRequest) (permissions.Decision, error) {
 	sets, err := s.ruleSets(sessionID, root)
 	decision := permissions.Evaluate(permissions.Request{Tool: req.Tool, Command: req.Command, Shell: req.Shell, Poll: req.Poll, OtherDir: req.OtherDir}, permissions.Options{ProjectRoot: root, AllowReadOnly: approval.ReadOnlyUsable(req.Context)}, sets...)
 	if err != nil && decision.Effect != permissions.Deny {
-		return permissions.Decision{Effect: permissions.Ask}
+		return permissions.Decision{Effect: permissions.Ask}, err
 	}
 	if decision.Effect == permissions.Allow && decision.Source == permissions.SourceRule && !approval.RulesUsable(req.Context) {
-		return permissions.Decision{}
+		return permissions.Decision{}, err
 	}
-	return decision
+	return decision, err
 }
 
 // suggestionFor is what allow_always would remember for req, or nil. The default

@@ -287,29 +287,6 @@ func isBidiControl(r rune) bool {
 
 // startChildSession carries out one StartSession call of the run runID in rt.
 func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runID string, in protocol.PromptRequest, options protocol.RunOptions, args startSessionArgs) (string, error) {
-	meta, err := s.store.Meta(rt.id)
-	if err != nil {
-		return "", errors.New("this conversation is no longer available")
-	}
-	// A run that may not act on anything needing approval opens no child, and
-	// a remembered deny rule refuses the tool in every mode. Allow and ask
-	// rules do not apply: they must not answer a suggestion for the user.
-	if options.ApprovalPolicy == "deny" {
-		return "", errors.New("approval policy denies opening a child session; do the task here or skip it")
-	}
-	if rule := s.startSessionRule(ctx, rt, options); rule.Effect == permissions.Deny {
-		return "", errors.New("denied by permission rule " + rule.Rule)
-	}
-	var asked roleChoice
-	if args.Role != "" {
-		// Checked before anything is asked or used. A card shows this snapshot,
-		// and a child the user agrees to opens with it.
-		snapshot, model, err := s.startSessionRole(args.Role)
-		if err != nil {
-			return "", err
-		}
-		asked = roleChoice{snapshot: snapshot, model: model}
-	}
 	toolCallID := tools.ToolCallID(ctx)
 	if args.Role != "" {
 		// A retried call answers with the child it already opened; it neither
@@ -320,10 +297,29 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 		if ok {
 			return out, nil
 		}
-		// Read again: a call that just finished may have used the role.
-		if meta, err = s.store.Meta(rt.id); err != nil {
-			return "", errors.New("this conversation is no longer available")
+	}
+	meta, err := s.store.Meta(rt.id)
+	if err != nil {
+		return "", errors.New("this conversation is no longer available")
+	}
+	// A run that may not act on anything needing approval opens no child, and
+	// a remembered deny rule refuses the tool in every mode. Allow and ask
+	// rules do not apply: they must not answer a suggestion for the user.
+	if options.ApprovalPolicy == "deny" {
+		return "", errors.New("approval policy denies opening a child session; do the task here or skip it")
+	}
+	if err := s.checkStartSessionRules(ctx, rt, options); err != nil {
+		return "", err
+	}
+	var asked roleChoice
+	if args.Role != "" {
+		// Checked before anything is asked or used. A card shows this snapshot,
+		// and a child the user agrees to opens with it.
+		snapshot, model, err := s.startSessionRole(args.Role)
+		if err != nil {
+			return "", err
 		}
+		asked = roleChoice{snapshot: snapshot, model: model}
 	}
 	limit := childSessionLimit(options)
 	initiation := startSessionInitiation(ctx, meta, args)
@@ -385,6 +381,10 @@ func (s *Server) startChildSession(ctx context.Context, rt *runtimeSession, runI
 			return "", errors.New("the role became read-only after it was offered, so no child session was opened; ask again")
 		}
 	}
+	// The policy may have changed while the card was open.
+	if err := s.checkStartSessionRules(ctx, rt, options); err != nil {
+		return "", err
+	}
 	return s.createAndStartChild(ctx, rt, runID, in, options, args, initiation, asked)
 }
 
@@ -394,15 +394,22 @@ type roleChoice struct {
 	model    *protocol.ModelRef
 }
 
-// startSessionRule is the remembered-rule decision for StartSession in rt.
-func (s *Server) startSessionRule(ctx context.Context, rt *runtimeSession, options protocol.RunOptions) permissions.Decision {
+// checkStartSessionRules refuses creation if any applicable deny rules are unknown.
+func (s *Server) checkStartSessionRules(ctx context.Context, rt *runtimeSession, options protocol.RunOptions) error {
 	rt.mu.Lock()
 	workingDir := ""
 	if rt.agent != nil {
 		workingDir = rt.agent.WorkingDir
 	}
 	rt.mu.Unlock()
-	return s.evaluateRules(rt.id, projectRootFor(options, workingDir), tools.GateRequest{Context: ctx, Tool: StartSessionToolName})
+	rule, err := s.evaluateRulesWithError(rt.id, projectRootFor(options, workingDir), tools.GateRequest{Context: ctx, Tool: StartSessionToolName})
+	if rule.Effect == permissions.Deny {
+		return errors.New("denied by permission rule " + rule.Rule)
+	}
+	if err != nil {
+		return errors.New("could not check permission rules for opening a child session")
+	}
+	return nil
 }
 
 const errPublishPermissionPrefix = "publish permission request: "
