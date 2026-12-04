@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/Stack-Cairn/K-brain/internal/imagelink"
@@ -47,7 +49,7 @@ func (c *client) discover() (imagelink.Discovery, error) {
 }
 
 func (c *client) send(ctx context.Context, d imagelink.Discovery, method, path string, body io.Reader, header map[string]string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, d.URL+"/v1/image/"+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(d.URL, "/")+"/v1/image/"+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +62,11 @@ func (c *client) send(ctx context.Context, d imagelink.Discovery, method, path s
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("LiveAgent is not reachable: start LiveAgent and try again")
+		var dial *net.OpError
+		if errors.As(err, &dial) && dial.Op == "dial" {
+			return nil, errors.New("LiveAgent is not reachable: start LiveAgent and try again")
+		}
+		return nil, errors.New("the request to the image backend failed")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		defer resp.Body.Close()

@@ -979,6 +979,36 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - 运行选项带 `agent_roles: true` 且有启用的职位时，`StartSession` 的说明末尾附名册，参数表里也才有 `role`；没有时说明和参数与没有这项能力时相同。每个职位一行：`- <id>: <名字> — <职责>`；本次运行可以直接开的点名职位行尾加 `[named by the user: you may open it once with initiation "instructed"]`。点名的排在前面，其余按名字排序，至多 30 行，多出的写 `(N more roles are not listed.)`。名字和职责去掉控制字符与格式字符、压成一行，名字至多 40 个字符，职责至多 200 个字符；职位提示词不进名册。名册在每一轮开始时按当时的职位表生成。没有 `StartSession` 的运行没有名册。
 - 用户发起的运行带 `agent_roles: true`、有点名（规范化之后）且这一轮有 `StartSession` 时，这一轮的系统提示附加一段，不进历史：`## Roles named by the user`，列出点名职位的名字（取自职位表，不用客户端发来的）和 id，提示用 `role` 和 `instructed` 开子会话。
 
+### 仅生图令牌与图像 MCP
+
+外部进程（例如另一个 Agent 客户端）可以通过 `kn mcp serve --tools image` 使用图像工作台，不需要后端的主令牌。
+
+后端在本机模式下（回环监听且配置了主令牌）启动时生成第二把 Bearer 令牌。它只在 `/v1/image` 及其子路径有效，解析为桌面端作用域 `local/local`，没有配置权限：`settings`、`secrets` 和付费验证（`targets/<id>/verify`、`verifications`）返回 `403 IMAGE_FORBIDDEN`。其他路由对它返回 `401`。请求必须直接来自回环地址，带 `Forwarded`、`X-Forwarded-*` 或 `X-Kbrain-Image-Delegation` 头时拒绝；安装了委托解析器的部署不接受这把令牌。
+
+用这把令牌创建任务时，`count` 不得超过启动参数 `-image-token-max-count`（默认 1，最小 1），超出返回 `422 IMAGE_INVALID_INPUT`，不写入幂等记录。主令牌不受这个上限约束。
+
+后端监听就绪后把连接信息写到 `<数据目录>/image-backend.json`，正常退出时删除：
+
+```json
+{"url":"http://127.0.0.1:53124","imageToken":"…","maxJobCount":1,"pid":1234,"version":"0.107.54"}
+```
+
+文件先写临时文件再重命名。后端被强制结束时文件会留下，读取方以连接失败判断后端不在。读取方只接受纯 `http` 回环源，令牌不会发往其他主机。写入失败只在标准错误输出一行，不影响后端。
+
+`kn mcp serve [--tools code,image] [--data-dir <目录>]` 中 `--tools` 默认 `code`（原有 8 个工具）。`image` 组每次调用都重新读取发现文件，LiveAgent 重启后不需要改 MCP 配置。数据目录默认与后端相同（`LIVEAGENT_HOME`，否则 `~/.liveagent`）；LiveAgent 把数据目录迁到别处时用 `--data-dir` 指明。
+
+| 工具 | 对应接口 | 说明 |
+| --- | --- | --- |
+| `image_list_targets` | `GET /v1/image/targets` | 另带 `maxCountPerCall` |
+| `image_list_projects` | `GET /v1/image/projects` | |
+| `image_upload` | `POST /v1/image/assets` | 参数是本机绝对路径，上限 20 MB |
+| `image_generate` | `POST /v1/image/jobs` | 调用付费上游。省略 `projectId` 时使用标题为 `MCP` 的项目（没有则创建）；省略 `idempotencyKey` 时生成一个并在结果和错误里返回 |
+| `image_get_job` | `GET /v1/image/jobs/<id>` | `waitSeconds`（0–300）内轮询到结束，结果带 `finished` |
+| `image_save` | `GET /v1/image/assets/<id>/content` | 写到本机绝对路径，默认不覆盖已有文件 |
+| `image_cancel` | `POST /v1/image/jobs/<id>/cancel` | |
+
+这组工具不提供修改连接和密钥、付费验证、删除项目和任务。令牌与桌面端共用作用域，所以它能读取和取消桌面端创建的任务。
+
 ### 记住的权限规则（`capabilities.permission_rules: 1`、`readonly_auto_allow: 1`）
 
 后端在每次权限判定时沿 `parent_session_id` 向上读取最多三层会话规则，遇到已删除的父会话即停止。祖先新加或撤销的规则对已有后代的下一次判定生效。子会话的规则仅向其后代传播。

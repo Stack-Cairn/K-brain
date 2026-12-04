@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const FileName = "image-backend.json"
@@ -53,7 +54,20 @@ func Write(root string, d Discovery) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(temp, Path(root))
+	return retryBusy(func() error { return os.Rename(temp, Path(root)) })
+}
+
+// retryBusy rides out the moments when another process (a reader, an antivirus
+// scan) holds the file open; on Windows that makes rename and remove fail.
+func retryBusy(op func() error) error {
+	var err error
+	for attempt := 0; attempt < 25; attempt++ {
+		if err = op(); err == nil || errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return err
 }
 
 // Remove deletes the file only while it still belongs to pid, so a backend that
@@ -65,7 +79,7 @@ func Remove(root string, pid int) {
 	}
 	var d Discovery
 	if json.Unmarshal(raw, &d) == nil && d.PID == pid {
-		_ = os.Remove(Path(root))
+		_ = retryBusy(func() error { return os.Remove(Path(root)) })
 	}
 }
 

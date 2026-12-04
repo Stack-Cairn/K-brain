@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -270,6 +272,10 @@ func (t *toolset) generate(ctx context.Context, raw json.RawMessage) (any, error
 		return nil, fmt.Errorf("count %d exceeds the limit of %d image(s) per call; the user can raise it with the backend option -image-token-max-count", count, d.MaxJobCount)
 	}
 	key := in.IdempotencyKey
+	// Same rule as the backend: a header-safe token of visible ASCII.
+	if len(key) > 256 || strings.IndexFunc(key, func(c rune) bool { return c < 33 || c > 126 }) >= 0 {
+		return nil, errors.New("idempotencyKey must be 1-256 visible ASCII characters without spaces")
+	}
 	if key == "" {
 		var b [16]byte
 		if _, err := rand.Read(b[:]); err != nil {
@@ -304,31 +310,19 @@ func (t *toolset) generate(ctx context.Context, raw json.RawMessage) (any, error
 	return out, nil
 }
 
-// defaultProject finds the project titled "MCP" or creates it. The lock keeps
-// parallel calls in this process from creating it twice.
+// defaultProject finds the project titled "MCP" or creates it. The lock covers
+// parallel calls in this process. Another kn mcp serve may create one at the
+// same moment, so after creating, both sides settle on the oldest and the
+// newer, still empty one is removed.
 func (t *toolset) defaultProject(ctx context.Context, d imagelink.Discovery) (string, error) {
 	t.projectMu.Lock()
 	defer t.projectMu.Unlock()
-	cursor := ""
-	for page := 0; page < 20; page++ {
-		out, err := t.c.json(ctx, d, http.MethodGet, projectsPath(cursor), nil, nil)
-		if err != nil {
-			return "", err
-		}
-		var items []struct{ ID, Title string }
-		if err := json.Unmarshal(out["items"], &items); err != nil {
-			return "", errors.New("image backend returned an unreadable project list")
-		}
-		for _, p := range items {
-			if p.Title == DefaultProjectTitle {
-				return p.ID, nil
-			}
-		}
-		cursor = ""
-		_ = json.Unmarshal(out["nextCursor"], &cursor)
-		if cursor == "" {
-			break
-		}
+	existing, err := t.defaultProjects(ctx, d)
+	if err != nil {
+		return "", err
+	}
+	if len(existing) > 0 {
+		return existing[0], nil
 	}
 	out, err := t.c.json(ctx, d, http.MethodPost, "projects", map[string]any{"title": DefaultProjectTitle}, nil)
 	if err != nil {
@@ -338,7 +332,55 @@ func (t *toolset) defaultProject(ctx context.Context, d imagelink.Discovery) (st
 	if err := json.Unmarshal(out["project"], &project); err != nil || project.ID == "" {
 		return "", errors.New("image backend did not return the new project")
 	}
-	return project.ID, nil
+	existing, err = t.defaultProjects(ctx, d)
+	if err != nil || len(existing) == 0 || existing[0] == project.ID {
+		return project.ID, nil
+	}
+	if checkID("projectId", project.ID) == nil {
+		_, _ = t.c.json(ctx, d, http.MethodDelete, "projects/"+project.ID, nil, nil)
+	}
+	return existing[0], nil
+}
+
+// defaultProjects lists the ids of projects titled "MCP", oldest first.
+func (t *toolset) defaultProjects(ctx context.Context, d imagelink.Discovery) ([]string, error) {
+	type project struct {
+		ID, Title string
+		CreatedAt time.Time
+	}
+	var found []project
+	cursor := ""
+	for page := 0; page < 50; page++ {
+		out, err := t.c.json(ctx, d, http.MethodGet, projectsPath(cursor), nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		var items []project
+		if err := json.Unmarshal(out["items"], &items); err != nil {
+			return nil, errors.New("image backend returned an unreadable project list")
+		}
+		for _, p := range items {
+			if p.Title == DefaultProjectTitle {
+				found = append(found, p)
+			}
+		}
+		cursor = ""
+		_ = json.Unmarshal(out["nextCursor"], &cursor)
+		if cursor == "" {
+			break
+		}
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if !found[i].CreatedAt.Equal(found[j].CreatedAt) {
+			return found[i].CreatedAt.Before(found[j].CreatedAt)
+		}
+		return found[i].ID < found[j].ID
+	})
+	ids := make([]string, len(found))
+	for i, p := range found {
+		ids[i] = p.ID
+	}
+	return ids, nil
 }
 
 func jobFinished(status string) bool {
@@ -376,7 +418,8 @@ func (t *toolset) getJob(ctx context.Context, raw json.RawMessage) (any, error) 
 		var job struct{ Status string }
 		_ = json.Unmarshal(out["job"], &job)
 		finished := jobFinished(job.Status)
-		if finished || !time.Now().Add(t.pollEvery).Before(deadline) {
+		remaining := time.Until(deadline)
+		if finished || remaining <= 0 {
 			delete(out, "firstAvailableSeq")
 			delete(out, "lastEventSeq")
 			out["finished"], _ = json.Marshal(finished)
@@ -385,7 +428,7 @@ func (t *toolset) getJob(ctx context.Context, raw json.RawMessage) (any, error) 
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(t.pollEvery):
+		case <-time.After(min(t.pollEvery, remaining)):
 		}
 	}
 }
