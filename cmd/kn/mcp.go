@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -18,7 +21,11 @@ func mcpCLI(args []string, version string) error {
 	}
 	switch args[0] {
 	case "serve":
-		return mcp.Serve(context.Background(), version)
+		opts, err := mcpServeOptions(args[1:])
+		if err != nil {
+			return err
+		}
+		return mcp.ServeWith(context.Background(), version, opts)
 	case "test":
 		if len(args) < 2 {
 			return errors.New("usage: kn mcp test <name>")
@@ -100,6 +107,32 @@ func mcpCLI(args []string, version string) error {
 		return nil
 	}
 	return fmt.Errorf("unknown mcp subcommand %q (list|add|remove|serve|test)", args[0])
+}
+
+// mcpServeOptions parses `kn mcp serve [--tools code,image] [--data-dir dir]`.
+// Without --tools the coding tools are served, as in earlier versions.
+func mcpServeOptions(args []string) (mcp.ServeOptions, error) {
+	fs := flag.NewFlagSet("mcp serve", flag.ContinueOnError)
+	toolGroups := fs.String("tools", mcp.GroupCode, "comma-separated tool groups to serve: code, image")
+	dataDir := fs.String("data-dir", "", "LiveAgent data directory, for the image tools (defaults to the user data directory)")
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return mcp.ServeOptions{}, err
+	}
+	if fs.NArg() > 0 {
+		return mcp.ServeOptions{}, errors.New("usage: kn mcp serve [--tools code,image] [--data-dir dir]")
+	}
+	groups, err := mcp.ParseGroups(*toolGroups)
+	if err != nil {
+		return mcp.ServeOptions{}, err
+	}
+	opts := mcp.ServeOptions{Groups: groups}
+	if *dataDir != "" {
+		if opts.DataDir, err = filepath.Abs(*dataDir); err != nil {
+			return mcp.ServeOptions{}, err
+		}
+	}
+	return opts, nil
 }
 
 func mcpTestCLI(name string) error {
