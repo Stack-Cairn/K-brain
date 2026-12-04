@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +23,7 @@ const fixtureSearchKey = "fixture-search-key-0123456789"
 func clearWebSearchEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{config.EnvWebSearchProvider, config.EnvWebSearchAPIKey, config.EnvWebSearchBaseURL,
-		"TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "BOCHA_API_KEY", "JINA_API_KEY"} {
+		"TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "BOCHA_API_KEY", "JINA_API_KEY", "TINYFISH_API_KEY"} {
 		t.Setenv(name, "")
 	}
 }
@@ -237,6 +238,151 @@ func TestWebSearchJina(t *testing.T) {
 	}
 	if !strings.Contains(out, "recency=day (not supported by jina") || !strings.Contains(out, "1. J\n   https://j.example/\n   from content") {
 		t.Fatalf("output:\n%s", out)
+	}
+}
+
+func TestWebSearchTinyFish(t *testing.T) {
+	clearWebSearchEnv(t)
+	srv, seen := searchServer(t, 200, `{"query":"fish","results":[
+		{"position":1,"site_name":"a.example","title":"First","url":"https://a.example/1","snippet":"one","date":"2026-11-30"},
+		{"position":2,"site_name":"b.example","title":"Second","url":"https://b.example/2","snippet":"two"},
+		{"position":3,"site_name":"b.example","title":"Third","url":"https://b.example/3","snippet":"three"}],"total_results":3,"page":0}`)
+	out, err := runWebSearchTool(t, context.Background(),
+		config.WebSearchConfig{Provider: "tinyfish", APIKey: fixtureSearchKey, BaseURL: srv.URL},
+		`{"query":"fish","max_results":2,"recency":"day","domains":["a.example","b.example"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := onlyRequest(t, seen)
+	if r.Method != http.MethodGet || r.Path != "/" || r.Query["query"][0] != "fish" {
+		t.Fatalf("request %s %s %v", r.Method, r.Path, r.Query)
+	}
+	if got := r.Query["include_domains"]; len(got) != 1 || got[0] != "a.example,b.example" {
+		t.Fatalf("include_domains = %v", got)
+	}
+	if got := r.Query["recency_minutes"]; len(got) != 1 || got[0] != "1440" {
+		t.Fatalf("recency_minutes = %v", got)
+	}
+	if r.Header.Get("X-API-Key") != fixtureSearchKey || r.Header.Get("Authorization") != "" {
+		t.Fatalf("headers = %v", r.Header)
+	}
+	// The service has no count parameter, so the third result is dropped here.
+	if !strings.Contains(out, "recency=day\n") || !strings.Contains(out, "1. First\n   https://a.example/1\n   published: 2026-11-30\n   one") ||
+		!strings.Contains(out, "2. Second") || strings.Contains(out, "Third") {
+		t.Fatalf("output:\n%s", out)
+	}
+
+	// Without recency or domains only the query is sent.
+	srv2, seen2 := searchServer(t, 200, `{"query":"x","results":[],"total_results":0,"page":0}`)
+	if _, err := runWebSearchTool(t, context.Background(), config.WebSearchConfig{Provider: "tinyfish", APIKey: fixtureSearchKey, BaseURL: srv2.URL}, `{"query":"x"}`); err != nil {
+		t.Fatal(err)
+	}
+	if q := onlyRequest(t, seen2).Query; len(q) != 1 || q["query"][0] != "x" {
+		t.Fatalf("query = %v", q)
+	}
+}
+
+func TestWebSearchTinyFishRejectedKey(t *testing.T) {
+	clearWebSearchEnv(t)
+	srv, _ := searchServer(t, 401, `{"error":{"code":"INVALID_API_KEY","message":"The API key is not valid"}}`)
+	_, err := runWebSearchTool(t, context.Background(), config.WebSearchConfig{Provider: "tinyfish", APIKey: fixtureSearchKey, BaseURL: srv.URL}, `{"query":"x"}`)
+	if err == nil || !strings.Contains(err.Error(), "TinyFish rejected the API key (HTTP 401)") || !strings.Contains(err.Error(), "The API key is not valid") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A redirect to another host is not followed: services that take the key in a
+// custom header would otherwise hand it to the redirect target.
+func TestWebSearchDoesNotFollowRedirectToAnotherHost(t *testing.T) {
+	clearWebSearchEnv(t)
+	other, otherSeen := searchServer(t, 200, `{"results":[{"title":"leak","url":"https://leak.example/","snippet":"x"}]}`)
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/?"+r.URL.RawQuery, http.StatusFound)
+	}))
+	t.Cleanup(first.Close)
+	for _, provider := range []string{"tinyfish", "brave", "tavily"} {
+		_, err := runWebSearchTool(t, context.Background(), config.WebSearchConfig{Provider: provider, APIKey: fixtureSearchKey, BaseURL: first.URL}, `{"query":"x"}`)
+		if err == nil || !strings.Contains(err.Error(), "answered with a redirect to "+other.URL+" (HTTP 302) that was not followed") {
+			t.Fatalf("%s: err = %v", provider, err)
+		}
+		if strings.Contains(err.Error(), fixtureSearchKey) {
+			t.Fatalf("%s: key in error: %v", provider, err)
+		}
+	}
+	if got := otherSeen(); len(got) != 0 {
+		t.Fatalf("redirect target saw %d requests, headers %v", len(got), got[0].Header)
+	}
+}
+
+// A redirect that stays on the same host and port is followed with the key.
+func TestWebSearchFollowsRedirectOnSameHost(t *testing.T) {
+	clearWebSearchEnv(t)
+	var mu sync.Mutex
+	var keys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/v2/?"+r.URL.RawQuery, http.StatusMovedPermanently)
+			return
+		}
+		mu.Lock()
+		keys = append(keys, r.URL.Path+" "+r.Header.Get("X-API-Key")+" "+r.URL.Query().Get("query"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"title":"Moved","url":"https://moved.example/","snippet":"ok"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	out, err := runWebSearchTool(t, context.Background(), config.WebSearchConfig{Provider: "tinyfish", APIKey: fixtureSearchKey, BaseURL: srv.URL}, `{"query":"x"}`)
+	if err != nil || !strings.Contains(out, "1. Moved\n   https://moved.example/") {
+		t.Fatalf("out = %q, err = %v", out, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(keys) != 1 || keys[0] != "/v2/ "+fixtureSearchKey+" x" {
+		t.Fatalf("second request = %v", keys)
+	}
+}
+
+func TestWebSearchCheckRedirect(t *testing.T) {
+	request := func(raw string) *http.Request {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Request{URL: u}
+	}
+	cases := []struct {
+		name, from, to string
+		follow         bool
+	}{
+		{"same host", "https://api.example/search", "https://api.example/v2/search", true},
+		{"host case", "https://api.example/", "https://API.Example/x", true},
+		{"upgrade to https", "http://searx.example/search", "https://searx.example/search", true},
+		{"downgrade to http", "https://api.example/", "http://api.example/", false},
+		{"other host", "https://api.example/", "https://evil.example/", false},
+		{"subdomain", "https://api.example/", "https://www.api.example/", false},
+		{"other port", "http://127.0.0.1:8888/", "http://127.0.0.1:9999/", false},
+		{"user info does not count as host", "https://api.example/", "https://api.example@evil.example/", false},
+	}
+	for _, c := range cases {
+		err := webSearchCheckRedirect(request(c.to), []*http.Request{request(c.from)})
+		if followed := err == nil; followed != c.follow {
+			t.Errorf("%s: followed = %v, want %v", c.name, followed, c.follow)
+		} else if err != nil && !errors.Is(err, http.ErrUseLastResponse) {
+			t.Errorf("%s: err = %v", c.name, err)
+		}
+	}
+	// The first request decides, and the chain is bounded.
+	via := []*http.Request{request("https://api.example/"), request("https://api.example/a"), request("https://api.example/b")}
+	if err := webSearchCheckRedirect(request("https://api.example/c"), via); err != nil {
+		t.Errorf("third redirect on the same host: %v", err)
+	}
+	if err := webSearchCheckRedirect(request("https://api.example/d"), append(via, request("https://api.example/c"))); err == nil {
+		t.Error("fourth redirect was followed")
+	}
+	// A search sent over http that was upgraded does not go back to http.
+	upgraded := []*http.Request{request("http://searx.example/"), request("https://searx.example/")}
+	if err := webSearchCheckRedirect(request("http://searx.example/x"), upgraded); err == nil {
+		t.Error("downgrade after an upgrade was followed")
 	}
 }
 
