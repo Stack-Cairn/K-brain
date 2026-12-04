@@ -475,7 +475,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if !s.authorized(r) {
+		if !s.authorized(r) && !s.restrictedImageToken(r) {
 			imageUnauthorized(w, r)
 			return
 		}

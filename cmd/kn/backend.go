@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -53,6 +55,7 @@ func backendCLI(args []string) error {
 		}
 		return err
 	})
+	imageTokenMaxCount := fs.Int("image-token-max-count", 1, "images one job request may ask for when it uses the image-only token")
 	memoryOrganizerInterval := fs.Duration("memory-organizer-interval", 24*time.Hour, "default interval for backend memory organizer runs; 0 uses 24h. A schedule saved in settings (memoryOrganizer) takes precedence")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: kn backend [-listen address] [-parent-stdio] [-token bearer-token]")
@@ -190,6 +193,19 @@ func backendCLI(args []string) error {
 		}
 	} else {
 		imageModule = images.module
+		// The image-only token exists only where the desktop owner scope does:
+		// a loopback listener protected by the main token.
+		if imageModule.AllowLocalImageScope && *token != "" {
+			if *imageTokenMaxCount < 1 {
+				return errors.New("image-token-max-count must be at least 1")
+			}
+			var raw [32]byte
+			if _, err := rand.Read(raw[:]); err != nil {
+				return fmt.Errorf("image token: %w", err)
+			}
+			imageModule.RestrictedToken = hex.EncodeToString(raw[:])
+			imageModule.RestrictedMaxJobCount = *imageTokenMaxCount
+		}
 		defer func() {
 			closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
