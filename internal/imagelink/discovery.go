@@ -73,14 +73,19 @@ func retryBusy(op func() error) error {
 // Remove deletes the file only while it still belongs to pid, so a backend that
 // exits late does not erase the file of the one that replaced it.
 func Remove(root string, pid int) {
-	raw, err := os.ReadFile(Path(root))
-	if err != nil {
-		return
-	}
-	var d Discovery
-	if json.Unmarshal(raw, &d) == nil && d.PID == pid {
-		_ = retryBusy(func() error { return os.Remove(Path(root)) })
-	}
+	// Ownership is rechecked before every attempt: while this process waits
+	// for a busy file, its successor may publish a new one at the same path.
+	_ = retryBusy(func() error {
+		raw, err := os.ReadFile(Path(root))
+		if err != nil {
+			return os.ErrNotExist
+		}
+		var d Discovery
+		if json.Unmarshal(raw, &d) != nil || d.PID != pid {
+			return os.ErrNotExist
+		}
+		return os.Remove(Path(root))
+	})
 }
 
 // Read returns the published endpoint. The token is only ever sent to a plain

@@ -224,21 +224,39 @@ func TestAdvImageMCPGetJobWaitHonorsCancel(t *testing.T) {
 // backend: does each create its own "MCP" project?
 func TestAdvImageMCPTwoServersShareDefaultProject(t *testing.T) {
 	f := newImageMCPFixture(t, mcp.GroupImage)
-	f.server.image.RestrictedMaxJobCount = 1
 	a := imageMCPTool(t, f.root, "image_generate")
 	b := imageMCPTool(t, f.root, "image_generate")
-	done := make(chan *sdkmcp.CallToolResult, 2)
-	for _, gen := range []func(context.Context, map[string]any) (*sdkmcp.CallToolResult, error){a, b} {
-		go func() {
-			res, _ := gen(context.Background(), map[string]any{"targetId": "it_test", "prompt": "x"})
-			done <- res
-		}()
+	generate := func(gen func(context.Context, map[string]any) (*sdkmcp.CallToolResult, error)) string {
+		res, err := gen(context.Background(), map[string]any{"targetId": "it_test", "prompt": "x"})
+		if err != nil || res.IsError {
+			t.Errorf("generate: %v %v", err, res)
+			return ""
+		}
+		var out struct{ Job imaging.ImageJob }
+		_ = json.Unmarshal([]byte(res.Content[0].(*sdkmcp.TextContent).Text), &out)
+		return out.Job.ProjectID
 	}
-	<-done
-	<-done
+	// Two servers racing on the first call may each create "MCP". Neither is
+	// deleted, because it may already hold a job, so nothing is lost...
+	first := make(chan string, 2)
+	for _, gen := range []func(context.Context, map[string]any) (*sdkmcp.CallToolResult, error){a, b} {
+		go func() { first <- generate(gen) }()
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := f.server.image.Store.ReadProject(imageTestScope(), <-first); err != nil {
+			t.Fatalf("the project of a job is gone: %v", err)
+		}
+	}
 	page, err := f.server.image.Store.ListProjects(context.Background(), imageTestScope(), imaging.PageRequest{Limit: 30})
-	if err != nil || len(page.Items) != 1 {
+	if err != nil || len(page.Items) < 1 || len(page.Items) > 2 {
 		t.Fatalf("projects = %d %v", len(page.Items), err)
+	}
+	// ...and from then on both servers file under the same project.
+	if pa, pb := generate(a), generate(b); pa == "" || pa != pb {
+		t.Fatalf("servers did not settle on one project: %q %q", pa, pb)
+	}
+	if again, _ := f.server.image.Store.ListProjects(context.Background(), imageTestScope(), imaging.PageRequest{Limit: 30}); len(again.Items) != len(page.Items) {
+		t.Fatalf("later calls created more projects: %d -> %d", len(page.Items), len(again.Items))
 	}
 }
 

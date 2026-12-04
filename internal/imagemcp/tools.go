@@ -312,8 +312,9 @@ func (t *toolset) generate(ctx context.Context, raw json.RawMessage) (any, error
 
 // defaultProject finds the project titled "MCP" or creates it. The lock covers
 // parallel calls in this process. Another kn mcp serve may create one at the
-// same moment, so after creating, both sides settle on the oldest and the
-// newer, still empty one is removed.
+// same moment; every caller then settles on the oldest, so later jobs share a
+// project. The extra project is left alone: another process may already have
+// filed jobs in it, and deleting a project deletes its finished jobs.
 func (t *toolset) defaultProject(ctx context.Context, d imagelink.Discovery) (string, error) {
 	t.projectMu.Lock()
 	defer t.projectMu.Unlock()
@@ -335,9 +336,6 @@ func (t *toolset) defaultProject(ctx context.Context, d imagelink.Discovery) (st
 	existing, err = t.defaultProjects(ctx, d)
 	if err != nil || len(existing) == 0 || existing[0] == project.ID {
 		return project.ID, nil
-	}
-	if checkID("projectId", project.ID) == nil {
-		_, _ = t.c.json(ctx, d, http.MethodDelete, "projects/"+project.ID, nil, nil)
 	}
 	return existing[0], nil
 }
