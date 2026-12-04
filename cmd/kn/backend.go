@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,6 +23,7 @@ import (
 	"github.com/Stack-Cairn/K-brain/internal/backend"
 	"github.com/Stack-Cairn/K-brain/internal/config"
 	"github.com/Stack-Cairn/K-brain/internal/datapath"
+	"github.com/Stack-Cairn/K-brain/internal/imagelink"
 	"github.com/Stack-Cairn/K-brain/internal/mcp"
 	"github.com/Stack-Cairn/K-brain/internal/memory"
 	"github.com/Stack-Cairn/K-brain/internal/memoryruntime"
@@ -53,6 +56,7 @@ func backendCLI(args []string) error {
 		}
 		return err
 	})
+	imageTokenMaxCount := fs.Int("image-token-max-count", 1, "images one job request may ask for when it uses the image-only token")
 	memoryOrganizerInterval := fs.Duration("memory-organizer-interval", 24*time.Hour, "default interval for backend memory organizer runs; 0 uses 24h. A schedule saved in settings (memoryOrganizer) takes precedence")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: kn backend [-listen address] [-parent-stdio] [-token bearer-token]")
@@ -66,6 +70,9 @@ func backendCLI(args []string) error {
 	// secrets) from the environment so agent shells, MCP servers and hooks never
 	// inherit it.
 	bashrun.UnsetSecretEnv()
+	if *imageTokenMaxCount < 1 {
+		return errors.New("image-token-max-count must be at least 1")
+	}
 	if *dataDir != "" {
 		root, err := filepath.Abs(*dataDir)
 		if err != nil {
@@ -190,6 +197,16 @@ func backendCLI(args []string) error {
 		}
 	} else {
 		imageModule = images.module
+		// The image-only token exists only where the desktop owner scope does:
+		// a loopback listener protected by the main token.
+		if imageModule.AllowLocalImageScope && *token != "" {
+			var raw [32]byte
+			if _, err := rand.Read(raw[:]); err != nil {
+				return fmt.Errorf("image token: %w", err)
+			}
+			imageModule.RestrictedToken = hex.EncodeToString(raw[:])
+			imageModule.RestrictedMaxJobCount = *imageTokenMaxCount
+		}
 		defer func() {
 			closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -248,6 +265,16 @@ func backendCLI(args []string) error {
 	readyAddr := listener.Addr().String()
 	if host, port, splitErr := net.SplitHostPort(readyAddr); splitErr == nil && (host == "" || host == "::" || host == "0.0.0.0") {
 		readyAddr = net.JoinHostPort("127.0.0.1", port)
+	}
+	// Publish the image endpoint for kn mcp serve. It is optional: a write
+	// failure leaves the backend fully usable from LiveAgent.
+	if imageModule != nil && imageModule.RestrictedToken != "" {
+		link := imagelink.Discovery{URL: "http://" + readyAddr, ImageToken: imageModule.RestrictedToken, MaxJobCount: imageModule.RestrictedMaxJobCount, PID: os.Getpid(), Version: version}
+		if err := imagelink.Write(data.Root, link); err != nil {
+			fmt.Fprintln(os.Stderr, "image MCP discovery unavailable:", err)
+		} else {
+			defer imagelink.Remove(data.Root, link.PID)
+		}
 	}
 	fmt.Printf("k-brain backend listening on http://%s\n", readyAddr)
 	// A wedged backend can be inspected without stopping it: SIGUSR1 (Unix)

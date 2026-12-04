@@ -285,6 +285,7 @@ TUI 中的 `/compact retry` 可撤销最近一次压缩；`/rewind` 和 `/fork` 
 | --- | --- |
 | `kn acp` | 通过标准输入/输出接入 ACP 编辑器 |
 | `kn mcp serve` | 向其他客户端提供内置文件和命令工具 |
+| `kn mcp serve --tools image` | 向其他客户端提供运行中的 LiveAgent 图像工作台 |
 | `kn sessions` | 列出已保存会话 |
 | `kn update` | 更新已安装版本 |
 
