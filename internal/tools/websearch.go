@@ -44,7 +44,25 @@ var webSearchRecencies = []string{"day", "week", "month", "year"}
 var webSearchHTTP = func() *http.Client {
 	// The proxied transport honours the app proxy, or HTTPS_PROXY/NO_PROXY when
 	// run standalone; loopback hosts (a local SearXNG) are never proxied.
-	return &http.Client{Transport: netproxy.Transport(true), Timeout: webSearchTimeout}
+	return &http.Client{Transport: netproxy.Transport(true), Timeout: webSearchTimeout, CheckRedirect: webSearchCheckRedirect}
+}
+
+const webSearchMaxRedirects = 3
+
+// webSearchCheckRedirect follows a redirect only while it stays on the host and
+// port the search was sent to and no hop goes from https to http. Go removes Authorization
+// from a request it redirects to another host but keeps other headers, and some
+// services take the key in one (X-API-Key, X-Subscription-Token). A refused
+// redirect is returned as the response, so the caller reports its status.
+func webSearchCheckRedirect(req *http.Request, via []*http.Request) error {
+	first, last := via[0].URL, via[len(via)-1].URL
+	switch {
+	case len(via) > webSearchMaxRedirects,
+		!strings.EqualFold(req.URL.Host, first.Host),
+		last.Scheme == "https" && req.URL.Scheme != "https":
+		return http.ErrUseLastResponse
+	}
+	return nil
 }
 
 // WebSearchFallback returns a function that offers the web_search tool while
@@ -96,11 +114,12 @@ type webSearchBackend struct {
 }
 
 var webSearchBackends = map[string]webSearchBackend{
-	config.WebSearchTavily:  {label: "Tavily", defaultBase: "https://api.tavily.com", recency: true, request: tavilyRequest, parse: tavilyParse},
-	config.WebSearchBrave:   {label: "Brave Search", defaultBase: "https://api.search.brave.com", recency: true, request: braveRequest, parse: braveParse},
-	config.WebSearchSearXNG: {label: "SearXNG", recency: true, request: searxngRequest, parse: searxngParse},
-	config.WebSearchBocha:   {label: "Bocha", defaultBase: "https://api.bochaai.com", recency: true, request: bochaRequest, parse: bochaParse},
-	config.WebSearchJina:    {label: "Jina", defaultBase: "https://s.jina.ai", request: jinaRequest, parse: jinaParse},
+	config.WebSearchTavily:   {label: "Tavily", defaultBase: "https://api.tavily.com", recency: true, request: tavilyRequest, parse: tavilyParse},
+	config.WebSearchBrave:    {label: "Brave Search", defaultBase: "https://api.search.brave.com", recency: true, request: braveRequest, parse: braveParse},
+	config.WebSearchSearXNG:  {label: "SearXNG", recency: true, request: searxngRequest, parse: searxngParse},
+	config.WebSearchBocha:    {label: "Bocha", defaultBase: "https://api.bochaai.com", recency: true, request: bochaRequest, parse: bochaParse},
+	config.WebSearchJina:     {label: "Jina", defaultBase: "https://s.jina.ai", request: jinaRequest, parse: jinaParse},
+	config.WebSearchTinyFish: {label: "TinyFish", defaultBase: "https://api.search.tinyfish.ai", recency: true, request: tinyfishRequest, parse: tinyfishParse},
 }
 
 func runWebSearch(ctx context.Context, settings config.WebSearchConfig, args json.RawMessage) (string, error) {
@@ -223,6 +242,22 @@ func webSearchTransportError(ctx context.Context, label string, err error) error
 	return fmt.Errorf("web_search: could not reach %s: %v", label, err)
 }
 
+// webSearchRefusedRedirect returns where resp redirects to when it is a redirect
+// the client would have followed had webSearchCheckRedirect allowed it, and nil
+// for any other response (300, 304, or a redirect status without a Location).
+func webSearchRefusedRedirect(resp *http.Response) *url.URL {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	default:
+		return nil
+	}
+	to, err := resp.Location()
+	if err != nil || to.Host == "" || resp.Request == nil || resp.Request.URL == nil {
+		return nil
+	}
+	return to
+}
+
 func webSearchStatusError(backend webSearchBackend, resp *http.Response, body []byte) error {
 	label, code := backend.label, resp.StatusCode
 	detail := webSearchErrorDetail(body)
@@ -231,6 +266,12 @@ func webSearchStatusError(backend webSearchBackend, resp *http.Response, body []
 		suffix = ": " + detail
 	}
 	switch {
+	case webSearchRefusedRedirect(resp) != nil:
+		to, from := webSearchRefusedRedirect(resp), resp.Request.URL
+		if strings.EqualFold(to.Host, from.Host) && (from.Scheme != "https" || to.Scheme == "https") {
+			return fmt.Errorf("web_search: %s redirected more than %d times (HTTP %d); check webSearch.baseUrl", label, webSearchMaxRedirects, code)
+		}
+		return fmt.Errorf("web_search: %s answered with a redirect to %s://%s (HTTP %d) that was not followed, because it leaves the configured host or https; set webSearch.baseUrl to the service's final address", label, to.Scheme, to.Host, code)
 	case code == http.StatusUnauthorized || (code == http.StatusForbidden && backend.label != "SearXNG"):
 		return fmt.Errorf("web_search: %s rejected the API key (HTTP %d); check webSearch.apiKey%s", label, code, suffix)
 	case code == http.StatusForbidden:
@@ -566,6 +607,63 @@ func jinaParse(body []byte) ([]webSearchHit, error) {
 			snippet = x.Content
 		}
 		hits = append(hits, webSearchHit{Title: x.Title, URL: x.URL, Snippet: snippet, Published: x.Date})
+	}
+	return hits, nil
+}
+
+// TinyFish: GET /?query= with the key in X-API-Key. The service has no result
+// count parameter; formatWebSearch keeps the first q.Count results.
+func tinyfishRequest(ctx context.Context, base, key string, q webSearchQuery) (*http.Request, error) {
+	query := url.Values{"query": {q.Query}}
+	if minutes := tinyfishRecencyMinutes(q.Recency); minutes > 0 {
+		query.Set("recency_minutes", strconv.Itoa(minutes))
+	}
+	if len(q.Domains) > 0 {
+		query.Set("include_domains", strings.Join(q.Domains, ","))
+	}
+	req, err := getRequest(ctx, base+"/", query)
+	if err != nil {
+		return nil, err
+	}
+	// Assigned directly so HTTP/1.1 sends the header name as TinyFish documents it;
+	// Header.Set would send X-Api-Key.
+	req.Header["X-API-Key"] = []string{key}
+	return req, nil
+}
+
+// tinyfishRecencyMinutes turns the tool's recency (day, week, month, year, or ""
+// for no limit) into TinyFish's recency_minutes, which accepts 1 to 5,256,000.
+// It returns 0 when the search should not be limited by date.
+func tinyfishRecencyMinutes(recency string) int {
+	const day = 24 * 60
+	switch recency {
+	case "day":
+		return day
+	case "week":
+		return 7 * day
+	case "month":
+		return 30 * day
+	case "year":
+		return 365 * day
+	}
+	return 0
+}
+
+func tinyfishParse(body []byte) ([]webSearchHit, error) {
+	var r struct {
+		Results []struct {
+			Title   string `json:"title"`
+			URL     string `json:"url"`
+			Snippet string `json:"snippet"`
+			Date    string `json:"date"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return nil, err
+	}
+	hits := make([]webSearchHit, 0, len(r.Results))
+	for _, x := range r.Results {
+		hits = append(hits, webSearchHit{Title: x.Title, URL: x.URL, Snippet: x.Snippet, Published: x.Date})
 	}
 	return hits, nil
 }

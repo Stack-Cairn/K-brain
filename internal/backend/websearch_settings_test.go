@@ -22,7 +22,7 @@ const fixtureWebSearchKey = "fixture-web-search-key-42"
 func clearWebSearchEnvBackend(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{config.EnvWebSearchProvider, config.EnvWebSearchAPIKey, config.EnvWebSearchBaseURL,
-		"TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "BOCHA_API_KEY", "JINA_API_KEY"} {
+		"TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "BOCHA_API_KEY", "JINA_API_KEY", "TINYFISH_API_KEY"} {
 		t.Setenv(name, "")
 	}
 }
