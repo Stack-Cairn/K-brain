@@ -161,7 +161,7 @@ func (s *Server) resolveCreateRole(roleID string) (*session.RoleSnapshot, *proto
 	}
 	snapshot := &session.RoleSnapshot{ID: role.ID, Name: role.Name, Prompt: role.Prompt, Access: role.Access}
 	if role.Avatar != nil {
-		snapshot.Avatar = &session.RoleAvatar{Glyph: role.Avatar.Glyph, Color: role.Avatar.Color}
+		snapshot.Avatar = &session.RoleAvatar{Glyph: role.Avatar.Glyph, Color: role.Avatar.Color, Icon: role.Avatar.Icon}
 	}
 	var model *protocol.ModelRef
 	if role.Model != nil {
@@ -179,6 +179,10 @@ func roleView(role *session.RoleSnapshot) *protocol.SessionRole {
 	out := &protocol.SessionRole{ID: roleShortText(role.ID, resources.MaxRoleIDLen), Name: roleShortText(role.Name, resources.MaxRoleNameChars)}
 	if role.Avatar != nil {
 		out.Avatar = &protocol.RoleAvatar{Glyph: roleGlyph(role.Avatar.Glyph), Color: roleShortText(role.Avatar.Color, 16)}
+		// A snapshot is read from disk, so its icon is shown only in the stored shape.
+		if resources.ValidRoleIcon(role.Avatar.Icon) {
+			out.Avatar.Icon = role.Avatar.Icon
+		}
 	}
 	if role.ReadOnly() {
 		out.Access = session.RoleAccessReadOnly

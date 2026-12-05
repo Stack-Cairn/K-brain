@@ -131,6 +131,7 @@ type SessionRole struct {
 type RoleAvatar struct {
 	Glyph string `json:"glyph"`
 	Color string `json:"color"`
+	Icon  string `json:"icon,omitempty"`
 }
 
 // MessageChildReport names one child session report: the child, its title

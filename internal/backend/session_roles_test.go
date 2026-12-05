@@ -831,4 +831,12 @@ func TestHealthAdvertisesSessionRoles(t *testing.T) {
 	}
 }
 
+func TestHealthAdvertisesRoleAvatarIcons(t *testing.T) {
+	h := healthJSON(t, &Server{token: healthTestToken})
+	capabilities, _ := h["capabilities"].(map[string]any)
+	if jsonInt(t, capabilities["role_avatar_icons"], "capabilities.role_avatar_icons") != 1 {
+		t.Fatalf("capabilities = %v", capabilities)
+	}
+}
+
 func ptrTo[T any](v T) *T { return &v }

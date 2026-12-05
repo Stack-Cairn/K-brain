@@ -33,6 +33,7 @@ var ErrRoleSession = errors.New("this session has a role; continue it in LiveAge
 type RoleAvatar struct {
 	Glyph string `json:"glyph"`
 	Color string `json:"color"`
+	Icon  string `json:"icon,omitempty"`
 }
 
 // RoleSnapshot is the role copied into a session when it was created. Later
