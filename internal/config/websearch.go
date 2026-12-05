@@ -11,15 +11,16 @@ import (
 
 // Web search providers the web_search tool can call.
 const (
-	WebSearchTavily  = "tavily"
-	WebSearchBrave   = "brave"
-	WebSearchSearXNG = "searxng"
-	WebSearchBocha   = "bocha"
-	WebSearchJina    = "jina"
+	WebSearchTavily   = "tavily"
+	WebSearchBrave    = "brave"
+	WebSearchSearXNG  = "searxng"
+	WebSearchBocha    = "bocha"
+	WebSearchJina     = "jina"
+	WebSearchTinyFish = "tinyfish"
 )
 
 // WebSearchProviders lists the supported webSearch.provider values.
-var WebSearchProviders = []string{WebSearchTavily, WebSearchBrave, WebSearchSearXNG, WebSearchBocha, WebSearchJina}
+var WebSearchProviders = []string{WebSearchTavily, WebSearchBrave, WebSearchSearXNG, WebSearchBocha, WebSearchJina, WebSearchTinyFish}
 
 const (
 	// WebSearchDefaultResults is how many results a search returns unless the
@@ -39,10 +40,11 @@ const (
 
 // webSearchProviderKeyEnv is each provider's own API key variable.
 var webSearchProviderKeyEnv = map[string]string{
-	WebSearchTavily: "TAVILY_API_KEY",
-	WebSearchBrave:  "BRAVE_SEARCH_API_KEY",
-	WebSearchBocha:  "BOCHA_API_KEY",
-	WebSearchJina:   "JINA_API_KEY",
+	WebSearchTavily:   "TAVILY_API_KEY",
+	WebSearchBrave:    "BRAVE_SEARCH_API_KEY",
+	WebSearchBocha:    "BOCHA_API_KEY",
+	WebSearchJina:     "JINA_API_KEY",
+	WebSearchTinyFish: "TINYFISH_API_KEY",
 }
 
 // WebSearchKeyEnv names the provider-specific API key variable, or "" when the
@@ -53,7 +55,7 @@ func WebSearchKeyEnv(provider string) string { return webSearchProviderKeyEnv[pr
 // web_search tool calls when web search is on and the model's API cannot search
 // natively.
 //
-//	provider:   tavily, brave, searxng, bocha or jina
+//	provider:   tavily, brave, searxng, bocha, jina or tinyfish
 //	apiKey:     the service's key; like provider keys it may be $ENV, ${ENV} or !command
 //	baseUrl:    the service root (required for searxng, optional override for the others)
 //	maxResults: results per search (default 5, at most 10)
@@ -133,7 +135,8 @@ func (e WebSearchEffective) ResolveKey(ctx context.Context) (string, error) {
 // Effective applies the K_BRAIN_WEB_SEARCH_* and provider key variables over the
 // section and says whether the result is usable. Precedence for the key:
 // K_BRAIN_WEB_SEARCH_API_KEY, then the provider's own variable (TAVILY_API_KEY,
-// BRAVE_SEARCH_API_KEY, BOCHA_API_KEY, JINA_API_KEY), then webSearch.apiKey.
+// BRAVE_SEARCH_API_KEY, BOCHA_API_KEY, JINA_API_KEY, TINYFISH_API_KEY), then
+// webSearch.apiKey.
 func (w WebSearchConfig) Effective() WebSearchEffective {
 	return w.effective(os.Getenv)
 }
