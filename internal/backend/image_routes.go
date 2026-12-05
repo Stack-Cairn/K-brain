@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -36,9 +37,11 @@ type ImageAssets interface {
 
 // ImageAuthorization is issued only by trusted server-side authentication.
 // CanConfigure grants settings and secret management, independently of execution.
+// MaxJobCount caps the images one job request may ask for; 0 means no extra cap.
 type ImageAuthorization struct {
 	Scope        imaging.Scope
 	CanConfigure bool
+	MaxJobCount  int
 }
 
 // ImageScopeResolver verifies any delegated identity and its configuration grant.
@@ -56,6 +59,11 @@ type ImageModule struct {
 	Jobs                 ImageJobs
 	AllowLocalImageScope bool
 	ResolveScope         ImageScopeResolver
+	// RestrictedToken is a second Bearer credential for local automation. It is
+	// accepted only under /v1/image, never grants configuration, and caps each
+	// job request at RestrictedMaxJobCount images. Empty disables it.
+	RestrictedToken       string
+	RestrictedMaxJobCount int
 }
 
 func imageWireVersion() string { return imaging.WireVersion }
@@ -206,8 +214,54 @@ func imagePage(r *http.Request) (imaging.PageRequest, error) {
 	}
 	return p, nil
 }
+
+// restrictedImageToken reports whether the request carries the image-only token.
+// The main token must be configured, and the two must differ, so the restricted
+// credential can never stand in for (or be confused with) the owner's.
+func (s *Server) restrictedImageToken(r *http.Request) bool {
+	if s.image == nil || s.token == "" || s.image.RestrictedToken == "" || s.image.RestrictedToken == s.token {
+		return false
+	}
+	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || len(got) != len(s.image.RestrictedToken) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.image.RestrictedToken)) == 1
+}
+
+// imageLocalRequest reports whether the request arrived directly over loopback,
+// with no forwarding or delegation header that names another principal.
+func imageLocalRequest(r *http.Request) bool {
+	for _, header := range []string{"X-Kbrain-Image-Delegation", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host"} {
+		if len(r.Header.Values(header)) > 0 {
+			return false
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// restrictedImageAuthorization decides what a request holding the image-only
+// token may do. It runs after restrictedImageToken has matched.
+func (s *Server) restrictedImageAuthorization(r *http.Request) (ImageAuthorization, error) {
+	// The token belongs to the single desktop owner. Under delegated scopes it
+	// names no principal, and off loopback it would outlive the local trust model.
+	// A missing cap is a wiring mistake, not permission for unlimited requests.
+	if s.image.ResolveScope != nil || !s.image.AllowLocalImageScope || !imageLocalRequest(r) || s.image.RestrictedMaxJobCount < 1 {
+		return ImageAuthorization{}, imageError(imaging.CodeForbidden)
+	}
+	return ImageAuthorization{Scope: imaging.Scope{OwnerID: "local", BackendID: "local"}, MaxJobCount: s.image.RestrictedMaxJobCount}, nil
+}
+
 func (s *Server) resolveImageScope(r *http.Request) (ImageAuthorization, error) {
 	denied := imageError(imaging.CodeForbidden)
+	if s.restrictedImageToken(r) {
+		return s.restrictedImageAuthorization(r)
+	}
 	if s.token == "" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || !s.authorized(r) {
 		return ImageAuthorization{}, denied
 	}
@@ -223,17 +277,7 @@ func (s *Server) resolveImageScope(r *http.Request) (ImageAuthorization, error) 
 	}
 	// A forwarded/delegated request must never fall back to the desktop owner
 	// when the verifier has not been installed.
-	for _, header := range []string{"X-Kbrain-Image-Delegation", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host"} {
-		if len(r.Header.Values(header)) > 0 {
-			return ImageAuthorization{}, denied
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	ip := net.ParseIP(host)
-	if !s.image.AllowLocalImageScope || ip == nil || !ip.IsLoopback() {
+	if !s.image.AllowLocalImageScope || !imageLocalRequest(r) {
 		return ImageAuthorization{}, denied
 	}
 	return ImageAuthorization{Scope: imaging.Scope{OwnerID: "local", BackendID: "local"}, CanConfigure: true}, nil
@@ -280,7 +324,7 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 		s.imageAssets(w, r, scope, parts)
 		return
 	case "jobs":
-		s.imageJobs(w, r, scope, parts)
+		s.imageJobs(w, r, scope, authorization.MaxJobCount, parts)
 		return
 	}
 	imageHTTPError(w, r, imageError(imaging.CodeNotFound))

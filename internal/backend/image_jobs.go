@@ -8,7 +8,7 @@ import (
 	"github.com/Stack-Cairn/K-brain/internal/imaging"
 )
 
-func (s *Server) imageJobs(w http.ResponseWriter, r *http.Request, scope imaging.Scope, parts []string) {
+func (s *Server) imageJobs(w http.ResponseWriter, r *http.Request, scope imaging.Scope, maxCount int, parts []string) {
 	jobs := s.image.Jobs
 	if jobs == nil || s.image.Store == nil {
 		imageHTTPError(w, r, imageError(imaging.CodeUnavailable))
@@ -39,6 +39,12 @@ func (s *Server) imageJobs(w http.ResponseWriter, r *http.Request, scope imaging
 		}
 		var input imaging.CreateJobRequest
 		if !imageDecode(w, r, &input) {
+			return
+		}
+		// The credential's cap is checked here, before the idempotency record and
+		// any provider call, so an over-limit request leaves nothing behind.
+		if maxCount > 0 && input.Count > maxCount {
+			imageHTTPError(w, r, imageError(imaging.CodeInvalidInput))
 			return
 		}
 		job, replay, err := jobs.CreateJob(r.Context(), scope, keys[0], input)

@@ -285,6 +285,7 @@ At creation, subagents copy the parent's execution tool set, including custom re
 | --- | --- |
 | `kn acp` | Connect ACP editors over standard input/output |
 | `kn mcp serve` | Expose built-in file and command tools to other clients |
+| `kn mcp serve --tools image` | Expose the running LiveAgent image workspace to other clients |
 | `kn sessions` | List saved sessions |
 | `kn update` | Update the installed version |
 
