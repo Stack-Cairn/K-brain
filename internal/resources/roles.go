@@ -32,6 +32,7 @@ const (
 	MaxRolePromptChars      = 20000
 	maxRoleGlyphChars       = 8
 	maxRoleGlyphBytes       = 32
+	MaxRoleIconChars        = 64
 	maxRoleModelChars       = 256
 	// maxRolesFileBytes bounds what is read from roles.json.
 	maxRolesFileBytes = 32 << 20
@@ -79,6 +80,9 @@ type Role struct {
 type RoleAvatar struct {
 	Glyph string `json:"glyph"` // one emoji or one or two characters
 	Color string `json:"color"` // one of RoleColors
+	// Icon names an icon of the client's icon set; "" means none. The glyph
+	// stays required: a client without the icon shows the glyph.
+	Icon string `json:"icon,omitempty"`
 }
 
 type RoleModel struct {
@@ -450,7 +454,7 @@ func (s *RoleStore) Patch(id string, patch RolePatch) (RoleState, error) {
 	if len(patch.Avatar) > 0 && string(patch.Avatar) != "null" {
 		avatar = &RoleAvatar{}
 		if err := strictJSON(patch.Avatar, avatar); err != nil {
-			return RoleState{}, &RoleInvalidError{Reason: "avatar must be an object with glyph and color"}
+			return RoleState{}, &RoleInvalidError{Reason: "avatar must be an object with glyph, color and icon"}
 		}
 	}
 	if len(patch.Model) > 0 && string(patch.Model) != "null" {
@@ -596,6 +600,9 @@ func validateRole(r Role) error {
 		if a.Glyph == "" || utf8.RuneCountInString(a.Glyph) > maxRoleGlyphChars || len(a.Glyph) > maxRoleGlyphBytes || !utf8.ValidString(a.Glyph) || !glyphText(a.Glyph) {
 			return invalid("avatar.glyph must be one emoji or one or two characters")
 		}
+		if a.Icon != "" && !ValidRoleIcon(a.Icon) {
+			return invalid("avatar.icon must be an icon name: lowercase letters and digits joined by single hyphens")
+		}
 	}
 	if m := r.Model; m != nil {
 		switch {
@@ -623,6 +630,17 @@ func multiLineText(text string) bool {
 		return unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t'
 	})
 }
+
+// ValidRoleIcon reports whether name has the shape of an icon name. The
+// backend does not know the client's icon set, so it checks the shape only; a
+// client that has no icon of that name shows the glyph.
+func ValidRoleIcon(name string) bool {
+	return len(name) <= MaxRoleIconChars && roleIconPattern.MatchString(name)
+}
+
+// roleIconPattern is lowercase letters and digits in groups joined by single
+// hyphens, so a name is safe in a module path or a class name.
+var roleIconPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 // glyphText allows the zero-width joiner of emoji sequences and no other
 // control or format character.

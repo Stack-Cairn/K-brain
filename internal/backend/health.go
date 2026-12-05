@@ -168,6 +168,9 @@ type healthCapabilities struct {
 	// child report runs before the next user run. Start-session permission
 	// details and results carry role.
 	AgentRoles int `json:"agent_roles"`
+	// RoleAvatarIcons is 1 where a role's avatar accepts icon, an icon name,
+	// next to glyph and color, and role snapshots and summaries carry it.
+	RoleAvatarIcons int `json:"role_avatar_icons"`
 }
 
 // healthRunSandboxV1 describes per-run sandboxing (options.sandbox). Clients
@@ -299,6 +302,7 @@ func (s *Server) health() healthResponse {
 			ChildReports:                1,
 			SessionRoles:                1,
 			AgentRoles:                  1,
+			RoleAvatarIcons:             1,
 		},
 		HostBridge: s.hostBridge.status(),
 	}

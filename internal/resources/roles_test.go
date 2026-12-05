@@ -35,7 +35,7 @@ func TestRoleStoreCRUDAndRevisions(t *testing.T) {
 		t.Fatalf("empty table = %+v, %v", state, err)
 	}
 	reviewer := testRole("reviewer")
-	reviewer.Avatar = &RoleAvatar{Glyph: "🧐", Color: "blue"}
+	reviewer.Avatar = &RoleAvatar{Glyph: "🧐", Color: "blue", Icon: "3d-shield-check"}
 	reviewer.Model = &RoleModel{Provider: "p", Model: "m", Reasoning: "high"}
 	reviewer.Access = RoleAccessReadOnly
 	state, err = store.Create(reviewer, ptr(uint64(0)))
@@ -131,6 +131,12 @@ func TestRoleStoreValidation(t *testing.T) {
 		"color":              func(r *Role) { r.Avatar = &RoleAvatar{Glyph: "A", Color: "#ff0000"} },
 		"empty glyph":        func(r *Role) { r.Avatar = &RoleAvatar{Glyph: "", Color: "red"} },
 		"long glyph":         func(r *Role) { r.Avatar = &RoleAvatar{Glyph: "abcdefghi", Color: "red"} },
+		"icon uppercase":     func(r *Role) { r.Avatar = &RoleAvatar{Glyph: "A", Color: "red", Icon: "Rocket"} },
+		"icon path":          func(r *Role) { r.Avatar = &RoleAvatar{Glyph: "A", Color: "red", Icon: "../rocket"} },
+		"icon double hyphen": func(r *Role) { r.Avatar = &RoleAvatar{Glyph: "A", Color: "red", Icon: "rocket--2"} },
+		"icon edge hyphen":   func(r *Role) { r.Avatar = &RoleAvatar{Glyph: "A", Color: "red", Icon: "rocket-"} },
+		"icon too long":      func(r *Role) { r.Avatar = &RoleAvatar{Glyph: "A", Color: "red", Icon: strings.Repeat("a", 65)} },
+		"icon without glyph": func(r *Role) { r.Avatar = &RoleAvatar{Color: "red", Icon: "rocket"} },
 		"glyph bidi":         func(r *Role) { r.Avatar = &RoleAvatar{Glyph: "‮A", Color: "red"} },
 		"model without name": func(r *Role) { r.Model = &RoleModel{Provider: "p"} },
 		"model reasoning":    func(r *Role) { r.Model = &RoleModel{Model: "m", Reasoning: "huge"} },
@@ -149,7 +155,7 @@ func TestRoleStoreValidation(t *testing.T) {
 	// Edge values that are allowed.
 	role := testRole(strings.Repeat("a", 64))
 	role.Name, role.Description, role.Prompt = long(40), long(198)+"\n\t", long(20000)
-	role.Avatar = &RoleAvatar{Glyph: "👩‍💻", Color: "teal"}
+	role.Avatar = &RoleAvatar{Glyph: "👩‍💻", Color: "teal", Icon: strings.Repeat("a", 64)}
 	role.Access = RoleAccessDefault
 	if _, err := store.Create(role, nil); err != nil {
 		t.Fatal(err)
