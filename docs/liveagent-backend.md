@@ -915,10 +915,10 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 | GET | `/v1/roles` | 无 | 200 `{version, revision, roles}` | |
 | PUT | `/v1/roles` | `{roles, baseRevision?}`，整体替换 | 200，同上 | 400 形状或校验不对；409 修订号不一致 |
 | POST | `/v1/roles` | `{role, baseRevision?}`；`role.id` 为空时生成 `role-<16 位十六进制>` | 201，同上 | 400；409 修订号不一致或 ID 已存在 |
-| PATCH | `/v1/roles/{id}` | 要改的字段：`name`、`description`、`prompt`、`enabled`、`avatar`、`model`、`access`，加 `baseRevision?`；`avatar`、`model` 为 `null` 时清空；不能改 `id` | 200，同上 | 400 ID 形状不对或校验不对；404 不存在；409 修订号不一致 |
+| PATCH | `/v1/roles/{id}` | 要改的字段：`name`、`description`、`prompt`、`enabled`、`avatar`、`model`、`access`，加 `baseRevision?`；`avatar`、`model` 为 `null` 时清空；`avatar` 整体替换，不带 `icon` 即清掉图标；不能改 `id` | 200，同上 | 400 ID 形状不对或校验不对；404 不存在；409 修订号不一致 |
 | DELETE | `/v1/roles/{id}?baseRevision=N` | 无 | 200，同上 | 400；404；409 |
 
-- 职位：`{id, name, description, prompt, enabled, avatar?: {glyph, color}, model?: {provider, model, reasoning?}, access?}`。校验：`id` 为 1～64 个 `[A-Za-z0-9_-]`，唯一；`name` 去掉首尾空白后 1～40 个字符，不含控制字符和格式字符（双向控制、零宽字符）；`description` 至多 200 个字符、`prompt` 至多 20000 个字符，除换行和制表符外不含控制字符；`access` 只能是空、`default`、`readonly`；`avatar.color` 是 `gray`、`red`、`orange`、`yellow`、`green`、`teal`、`blue`、`purple` 之一，`avatar.glyph` 1～8 个字符（至多 32 字节），只允许零宽连接符这一个格式字符；`model.model` 必填，`model.reasoning` 为空或 `off|minimal|low|medium|high|xhigh|max`。至多 128 个职位，可以同时启用多个。请求体上限 16 MiB，未知字段返回 400。
+- 职位：`{id, name, description, prompt, enabled, avatar?: {glyph, color, icon?}, model?: {provider, model, reasoning?}, access?}`。校验：`id` 为 1～64 个 `[A-Za-z0-9_-]`，唯一；`name` 去掉首尾空白后 1～40 个字符，不含控制字符和格式字符（双向控制、零宽字符）；`description` 至多 200 个字符、`prompt` 至多 20000 个字符，除换行和制表符外不含控制字符；`access` 只能是空、`default`、`readonly`；`avatar.color` 是 `gray`、`red`、`orange`、`yellow`、`green`、`teal`、`blue`、`purple` 之一，`avatar.glyph` 1～8 个字符（至多 32 字节），只允许零宽连接符这一个格式字符；`avatar.icon` 可省略（能力 `role_avatar_icons`），是客户端图标库里的图标名：小写字母和数字，用单个连字符连接，至多 64 个字符，后端只校验形状、不校验图标是否存在，`glyph` 仍然必填，供没有这个图标的客户端显示；`model.model` 必填，`model.reasoning` 为空或 `off|minimal|low|medium|high|xhigh|max`。至多 128 个职位，可以同时启用多个。请求体上限 16 MiB，未知字段返回 400。
 - `revision` 每次写入加一。`baseRevision` 给出时必须等于当前修订号。错误响应不带文件路径等原始文件系统错误（500 只回“读写失败”，详情写日志）。
 - 共用一个数据目录的多个后端进程：每次读写都在 `roles.json.lock` 的跨进程文件锁里读取磁盘上的最新文件，写入先写临时文件再改名；并发的同 ID 创建只有一个成功，其余 409；并发删除只有一个成功，其余 404。
 - 单个职位条目不合本版本的校验（例如新版本加的 `access` 值或颜色、重复的 ID），或带有本版本不认识的字段（包括 `avatar`、`model` 里的字段）时，只有这一条不可用：`GET` 和按 ID 取职位都不出现它（记日志），用它的 ID 创建会话返回 400，其余职位照常。写入（创建、修改、删除别的职位、整体替换）把它的原始 JSON 原样留在文件里，排在其他职位后面；`DELETE /v1/roles/{id}` 能删掉它，整体替换里带同 ID 的职位时由新条目取代它，`POST` 用它的 ID 返回 409。128 个的上限把它也算进去（已经超限的表仍可以删减）。新版本给职位加了字段时，这个职位在旧版本里因此不可见、不能用：这是有意的偏严，旧版本不会在不知道新限制的情况下使用它，也不会在改写文件时丢掉新字段。
@@ -929,7 +929,7 @@ MCP 工具可以在 `tools/list` 的 `_meta` 里声明一个界面资源：`_met
 - `POST /v1/sessions` 新增 `role_id`。职位不存在或没启用返回 400，信息里写明职位 ID；ID 形状不对返回 400；后端没有职位表时返回 400；职位表读不出返回 500。职位配了模型时，会话的模型用职位的 `provider`/`model`，请求里的 `model` 被覆盖，返回的会话视图里是实际用的模型（`reasoning` 不由后端应用，客户端从职位表读取）。顶层会话和带 `parent_session_id` 的子会话都支持；子会话不继承父会话的职位。
 - 职位快照（`id`、`name`、`avatar`、`prompt`、`access`）和会话一起创建：先写会话目录里的 `role.json`，再写 `session.jsonl`（元数据行里也有一份 `role`）；会话文件写失败时 `role.json` 一并删除。之后任何写入都不能设置、更换或去掉它：`PATCH /v1/sessions/{id}` 不接受 `role`/`role_id`（400），存储层拒绝任何改变快照的写入，`role.json` 写好后不再改写。复制（TUI 的 fork）和历史导入创建的会话没有职位，也没有 `role.json`；导入不能覆盖已有的带职位会话。删除会话时整个目录一起删除。
 - 读取时以 `role.json` 为准：不认识职位的旧版 K-brain/kn 改写会话文件时会丢掉 `role` 或写成 `null`，`role.json` 不受影响，职位和只读限制仍然有效；会话文件里的 `role` 与它不一致时也以它为准，下一次写入把会话文件改回来。`role.json` 读不出或形状不对（不是带 `id` 的对象）时按损坏的快照处理，即只读。没有 `role.json` 而会话文件里有 `role` 的会话（这一版之前创建的）沿用会话文件里的，下一次写入时补写 `role.json`。
-- 会话摘要（列表、快照、变化流的 `session`）和会话视图新增 `role: {id, name, avatar?, access?}`，不带提示词；`access` 为 `"readonly"` 时会话是只读的，否则省略。名字和字符去掉控制字符与格式字符。会话创建时变化流记一次 `upsert`，之后职位不再变化。
+- 会话摘要（列表、快照、变化流的 `session`）和会话视图新增 `role: {id, name, avatar?, access?}`，不带提示词；`access` 为 `"readonly"` 时会话是只读的，否则省略。名字和字符去掉控制字符与格式字符。`avatar.icon` 形状不对时省略，`glyph` 照常返回。会话创建时变化流记一次 `upsert`，之后职位不再变化。
 - 每一轮运行（用户运行、唤醒、目标轮次、定时任务、队列、交办运行、子会话回报续跑、恢复）开始时，职位提示词作为本轮的系统提示附加，紧跟父子会话说明之后，不进历史：`## Session role` 加 `You are working in the role "<名字>".` 加提示词。名字压成一行、去掉控制字符和格式字符、至多 40 个字符；提示词去掉换行和制表符以外的控制字符和所有格式字符、至多 20000 个字符。只读职位另加一句只读说明。父子会话说明里不出现职位名。
 - kn 的终端界面、`kn run -resume/-continue` 和 ACP 拒绝继续带职位的会话（它们不应用职位）。
 
