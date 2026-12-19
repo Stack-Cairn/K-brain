@@ -404,3 +404,32 @@ func TestBackendQueueLongPollWakeCancelAndShutdown(t *testing.T) {
 		t.Fatal("shutdown blocked reader")
 	}
 }
+
+// Nothing waits, so a restart must not make the next message wait for a resume.
+func TestBackendQueueRestartKeepsAnEmptyQueueRunning(t *testing.T) {
+	store, err := session.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	dir := t.TempDir()
+	client := &scriptedClient{response: "done"}
+	s, h := newTestServer(t, store, dir, client)
+	sess := createTestSession(t, h.URL)
+	path := "/v1/sessions/" + sess.ID + "/queue"
+	completed := func(out queueResponse) bool { return out.Receipt.State == "completed" }
+	queueTestSubmit(t, h.URL+path, "before", "hello")
+	queueTestWait(t, h.URL+path+"?client_request_id=before", completed)
+	s.Close()
+	restored, err := New(Options{Store: store, EventDir: dir, DefaultCWD: t.TempDir(), Factory: func(_ context.Context, _ string, model protocol.ModelRef) (*agent.Agent, error) {
+		return agent.New(client, model.Model, 1024, "system"), nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	h2 := httptest.NewServer(restored)
+	defer h2.Close()
+	queueTestSubmit(t, h2.URL+path, "after", "hello again")
+	queueTestWait(t, h2.URL+path+"?client_request_id=after", completed)
+}
