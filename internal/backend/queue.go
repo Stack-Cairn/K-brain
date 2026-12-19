@@ -69,10 +69,13 @@ func (rt *runtimeSession) loadQueueLocked() error {
 				return errors.New("invalid queue edit identity")
 			}
 		}
-		// Restoring work never implicitly replays tool operations.
-		doc.Paused = true
 		if err := rt.recoverQueueAcceptancesLocked(doc); err != nil {
 			return err
+		}
+		// Restoring work never implicitly replays tool operations. An empty
+		// queue has nothing to replay and must not hold back the next message.
+		if len(doc.Items)+len(doc.Edits) > 0 {
+			doc.Paused = true
 		}
 	}
 	rt.queue = doc

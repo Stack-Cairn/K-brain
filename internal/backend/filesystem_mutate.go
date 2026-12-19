@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/Stack-Cairn/K-brain/internal/exclusive"
 )
 
 func mutateFilesystem(root *os.Root, path string, in filesystemInput) (any, error) {
@@ -106,8 +108,8 @@ func mutateFilesystem(root *os.Root, path string, in filesystemInput) (any, erro
 				return nil, err
 			}
 		} else {
-			// Hard-link creation is exclusive, so a concurrent creator is not overwritten.
-			if err := root.Link(temporary, path); err != nil {
+			// A concurrent creator is not overwritten.
+			if err := exclusive.PublishIn(root, temporary, path); err != nil {
 				return nil, err
 			}
 		}
