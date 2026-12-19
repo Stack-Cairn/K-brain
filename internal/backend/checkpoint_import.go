@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Stack-Cairn/K-brain/internal/exclusive"
 )
 
 type legacyCheckpointImport struct {
@@ -155,7 +157,7 @@ func writeImportFile(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Link(tmpName, path); errors.Is(err, os.ErrExist) {
+	if err := exclusive.Publish(tmpName, path); errors.Is(err, os.ErrExist) {
 		existing, readErr := os.ReadFile(path)
 		if readErr == nil && bytes.Equal(existing, data) {
 			return nil

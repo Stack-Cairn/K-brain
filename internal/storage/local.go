@@ -9,6 +9,7 @@ import (
 
 	"github.com/Stack-Cairn/K-brain/internal/config"
 	"github.com/Stack-Cairn/K-brain/internal/datapath"
+	"github.com/Stack-Cairn/K-brain/internal/exclusive"
 	"github.com/Stack-Cairn/K-brain/internal/memory"
 	"github.com/Stack-Cairn/K-brain/internal/resources"
 	"github.com/Stack-Cairn/K-brain/internal/session"
@@ -156,7 +157,7 @@ func initializeConfig(path string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Link(f.Name(), path); err != nil {
+	if err := exclusive.Publish(f.Name(), path); err != nil {
 		if !os.IsExist(err) {
 			return err
 		}

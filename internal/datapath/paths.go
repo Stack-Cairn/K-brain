@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Stack-Cairn/K-brain/internal/exclusive"
 )
 
 const (
@@ -227,7 +229,7 @@ func publish(dst string, r io.Reader, mode os.FileMode) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := os.Link(temp, dst); err != nil && !os.IsExist(err) {
+	if err := exclusive.Publish(temp, dst); err != nil && !os.IsExist(err) {
 		return err
 	}
 	return nil
