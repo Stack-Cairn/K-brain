@@ -512,6 +512,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.debugStacks(w, r)
 		return
 	}
+	if r.URL.Path == "/v1/diagnostics/logs" {
+		s.diagnosticsLogs(w, r)
+		return
+	}
 	if r.URL.Path == "/v1/host-bridge" {
 		s.handleHostBridge(w, r)
 		return
@@ -610,6 +614,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/settings/providers/") && strings.HasSuffix(r.URL.Path, "/models") {
 		s.handleProviderModels(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/v1/settings/providers/") && strings.HasSuffix(r.URL.Path, "/probe") {
+		s.handleProviderProbe(w, r)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/settings/providers/") && strings.HasSuffix(r.URL.Path, "/secrets") {
@@ -2052,6 +2060,12 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	if err != nil && !cancelled {
 		detail := ai.ClassifyError(err, s.providerLiteralSecrets(rt.agent.Provider)...)
 		failure = &detail
+		// One line per run that a model request failed, after the retries: the
+		// diagnostics export reads k-brain.log. Failures that are not a model
+		// request (kind unknown) are not written as one.
+		if detail.Kind != ai.FailureUnknown {
+			s.logModelRequestFailure(rt.agent.Provider, rt.agent.Client, err, detail)
+		}
 		messages := rt.agent.MessagesSnapshot()
 		currentAssistantCount := 0
 		latestAssistant := -1

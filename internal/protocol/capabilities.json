@@ -418,6 +418,33 @@
       "firstRelease": "v0.107.54",
       "evidenceCommit": "pending",
       "missing": "/v1/roles rejects avatar.icon with 400 (unknown field), and role snapshots and summaries carry no icon. LiveAgent offers the emoji avatars only and drops icon from the avatars it writes."
+    },
+    {
+      "name": "provider_probe",
+      "type": "integer",
+      "compare": "eq",
+      "value": 1,
+      "firstRelease": "v0.107.55",
+      "evidenceCommit": "pending",
+      "missing": "POST /v1/settings/providers/{id}/probe answers 404. LiveAgent disables the test-connection button of the provider settings and says the backend is too old; model discovery is unchanged."
+    },
+    {
+      "name": "diagnostics_logs",
+      "type": "integer",
+      "compare": "eq",
+      "value": 1,
+      "firstRelease": "v0.107.55",
+      "evidenceCommit": "pending",
+      "missing": "GET /v1/diagnostics/logs answers 404. The Gateway reports the logs RPC as unsupported and the WebUI diagnostics export carries no backend log files; the desktop app keeps reading the log files from disk."
+    },
+    {
+      "name": "error_detail_stage",
+      "type": "integer",
+      "compare": "eq",
+      "value": 1,
+      "firstRelease": "v0.107.55",
+      "evidenceCommit": "pending",
+      "missing": "error_detail never carries stage and failed runs write no model.request line to k-brain.log. LiveAgent shows the failure kind without the failing step."
     }
   ]
 }

@@ -292,8 +292,12 @@ func updateProvider(p config.Provider, in settingsProviderUpdate) (config.Provid
 }
 
 func providerModelsID(path string) (string, error) {
+	return providerRouteID(path, "/models")
+}
+
+// providerRouteID is the provider ID in /v1/settings/providers/{id}<suffix>.
+func providerRouteID(path, suffix string) (string, error) {
 	const prefix = "/v1/settings/providers/"
-	const suffix = "/models"
 	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
 		return "", fmt.Errorf("provider ID is required")
 	}
@@ -308,42 +312,49 @@ func providerModelsID(path string) (string, error) {
 	return id, nil
 }
 
-func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
-	if s.settings == nil {
-		writeJSONError(w, 501, "backend settings are unavailable")
-		return
-	}
-	id, err := providerModelsID(r.URL.EscapedPath())
+// providerDraft is the body of a model discovery or a connection probe: the
+// provider fields being edited, laid over the stored provider.
+type providerDraft struct {
+	settingsProviderUpdate
+	ProviderID string `json:"providerId,omitempty"`
+	// Model is read by the probe only; discovery rejects it like any field it
+	// does not know.
+	Model *string `json:"model,omitempty"`
+}
+
+// providerFromDraft reads the draft of a /v1/settings/providers/{id}<suffix>
+// request and returns the provider it describes: the stored one with the
+// draft's fields applied, or the draft alone for an ID that is not stored
+// (such as "draft"). what names the request in error texts. On failure it
+// writes the 4xx reply and reports false.
+func (s *Server) providerFromDraft(w http.ResponseWriter, r *http.Request, suffix, what string, allowModel bool) (cfg *config.Config, id string, p config.Provider, draft providerDraft, ok bool) {
+	id, err := providerRouteID(r.URL.EscapedPath(), suffix)
 	if err != nil {
 		writeJSONError(w, 400, err.Error())
-		return
+		return nil, "", p, draft, false
 	}
-	cfg := s.settings.Snapshot()
+	cfg = s.settings.Snapshot()
 	p, exists := cfg.Providers[id]
-	var draft struct {
-		settingsProviderUpdate
-		ProviderID string `json:"providerId,omitempty"`
-	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	decoder.DisallowUnknownFields()
 	decodeErr := decoder.Decode(&draft)
-	if decodeErr != nil && decodeErr != io.EOF {
-		writeJSONError(w, 400, "invalid discovery request")
-		return
+	if (decodeErr != nil && decodeErr != io.EOF) || (!allowModel && draft.Model != nil) {
+		writeJSONError(w, 400, "invalid "+what+" request")
+		return nil, "", p, draft, false
 	}
 	if decodeErr == nil {
 		if err := decoder.Decode(new(any)); err != io.EOF {
-			writeJSONError(w, 400, "expected one discovery object")
-			return
+			writeJSONError(w, 400, "expected one "+what+" object")
+			return nil, "", p, draft, false
 		}
 	}
 	if draft.ProviderID != "" && draft.ProviderID != id {
 		writeJSONError(w, 400, "provider ID mismatch")
-		return
+		return nil, "", p, draft, false
 	}
 	if !exists && draft.BaseURL == "" {
 		writeJSONError(w, 404, "provider not found")
-		return
+		return nil, "", p, draft, false
 	}
 	// Like saving a provider (updateProvider), discovery keeps the stored key and
 	// headers when only the address changes; a key or header typed in the draft
@@ -351,6 +362,18 @@ func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
 	p, err = updateProvider(p, draft.settingsProviderUpdate)
 	if err != nil {
 		writeJSONError(w, 400, err.Error())
+		return nil, "", p, draft, false
+	}
+	return cfg, id, p, draft, true
+}
+
+func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
+	if s.settings == nil {
+		writeJSONError(w, 501, "backend settings are unavailable")
+		return
+	}
+	cfg, id, p, _, ok := s.providerFromDraft(w, r, "/models", "discovery", false)
+	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)

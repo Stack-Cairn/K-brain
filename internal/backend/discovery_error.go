@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/Stack-Cairn/K-brain/internal/ai"
 	"github.com/Stack-Cairn/K-brain/internal/config"
@@ -70,13 +71,27 @@ func unreachable(err error) bool {
 // literalSecrets lists the literal key and header values of a provider that
 // are long enough to be worth redacting.
 func literalSecrets(p config.Provider) []string {
-	var out []string
-	if len(p.APIKey) >= 8 {
-		out = append(out, p.APIKey)
-	}
+	out := keyLiterals(p.APIKey)
 	for _, h := range p.CustomHeaders {
 		if len(h.Value) >= 8 {
 			out = append(out, h.Value)
+		}
+	}
+	return out
+}
+
+// keyLiterals lists what a stored key can appear as in a request: the stored
+// text and, for a key kept as an environment reference ($VAR, ${VAR},
+// ${VAR:-default}), the value it resolves to. Command references (!cmd) are
+// not run for this.
+func keyLiterals(key string) []string {
+	var out []string
+	if len(key) >= 8 {
+		out = append(out, key)
+	}
+	if strings.HasPrefix(key, "$") {
+		if value, err := config.ResolveSecretContext(context.Background(), key); err == nil && len(value) >= 8 && value != key {
+			out = append(out, value)
 		}
 	}
 	return out

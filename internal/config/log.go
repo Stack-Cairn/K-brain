@@ -16,6 +16,10 @@ const (
 
 var logMu sync.Mutex
 
+// LogFileNames lists the event log and its rotated predecessor, newest first,
+// as file names inside Dir.
+func LogFileNames() []string { return []string{logFileName, logFileName + ".1"} }
+
 func LogEvent(op, detail string) {
 	logMu.Lock()
 	defer logMu.Unlock()

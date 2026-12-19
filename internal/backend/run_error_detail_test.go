@@ -51,10 +51,10 @@ func TestServerRunFailureCarriesErrorDetail(t *testing.T) {
 		body   string
 		want   protocol.ErrorDetail
 	}{
-		{"invalid key", 401, `{"error":{"message":"Incorrect API key provided: sk-live-abcdefgh12345678","type":"invalid_request_error"}}`, protocol.ErrorDetail{Kind: "invalid_api_key", UpstreamStatus: 401, ProviderMessage: "Incorrect API key provided: [redacted]"}},
-		{"rate limited", 429, `{"error":{"message":"Rate limit reached"}}`, protocol.ErrorDetail{Kind: "rate_limited", UpstreamStatus: 429, ProviderMessage: "Rate limit reached"}},
-		{"server error", 500, `<html>oops</html>`, protocol.ErrorDetail{Kind: "server_error", UpstreamStatus: 500}},
-		{"model missing", 404, `{"error":{"message":"The model does not exist"}}`, protocol.ErrorDetail{Kind: "not_found", UpstreamStatus: 404, ProviderMessage: "The model does not exist"}},
+		{"invalid key", 401, `{"error":{"message":"Incorrect API key provided: sk-live-abcdefgh12345678","type":"invalid_request_error"}}`, protocol.ErrorDetail{Kind: "invalid_api_key", UpstreamStatus: 401, ProviderMessage: "Incorrect API key provided: [redacted]", Stage: "http"}},
+		{"rate limited", 429, `{"error":{"message":"Rate limit reached"}}`, protocol.ErrorDetail{Kind: "rate_limited", UpstreamStatus: 429, ProviderMessage: "Rate limit reached", Stage: "http"}},
+		{"server error", 500, `<html>oops</html>`, protocol.ErrorDetail{Kind: "server_error", UpstreamStatus: 500, Stage: "http"}},
+		{"model missing", 404, `{"error":{"message":"The model does not exist"}}`, protocol.ErrorDetail{Kind: "not_found", UpstreamStatus: 404, ProviderMessage: "The model does not exist", Stage: "http"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -110,7 +110,7 @@ func TestServerPartialReplyCarriesErrorDetail(t *testing.T) {
 	}()
 	sess := createTestSession(t, httpServer.URL)
 	terminal, created := runFailure(t, httpServer.URL, sess.ID, "dropped")
-	want := protocol.ErrorDetail{Kind: "connection_lost"}
+	want := protocol.ErrorDetail{Kind: "connection_lost", Stage: "stream"}
 	if terminal.ErrorDetail == nil || *terminal.ErrorDetail != want {
 		t.Fatalf("terminal = %+v detail=%+v", terminal, terminal.ErrorDetail)
 	}
