@@ -45,6 +45,25 @@ const (
 // misconfigured, instead of silently falling back to a direct connection.
 var ErrInvalidProxy = errors.New("app proxy is enabled but its configuration is invalid")
 
+// TunnelError is an HTTP proxy that answered CONNECT with a status other than
+// 2xx: it was reached and refused, or could not open, the tunnel to the
+// target. Its text names the status, never the proxy.
+type TunnelError struct {
+	StatusCode int
+	Status     string
+}
+
+func (e *TunnelError) Error() string { return "proxy refused the tunnel: " + e.Status }
+
+// tunnelResponse turns a refused CONNECT into a TunnelError; the transport's
+// own error for it is plain text that cannot be told from other failures.
+func tunnelResponse(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return &TunnelError{StatusCode: res.StatusCode, Status: res.Status}
+	}
+	return nil
+}
+
 // state is the published proxy configuration. managed is false only for the
 // standalone environment state built when EnvVar is unset.
 type state struct {
@@ -160,8 +179,10 @@ func build() {
 		base := http.DefaultTransport.(*http.Transport)
 		transports.proxied = base.Clone()
 		transports.proxied.Proxy = proxyForRequest
+		transports.proxied.OnProxyConnectResponse = tunnelResponse
 		transports.direct = base.Clone()
 		transports.direct.Proxy = directProxyForRequest
+		transports.direct.OnProxyConnectResponse = tunnelResponse
 	})
 }
 
@@ -190,6 +211,49 @@ func ConnectionTransport(useProxy bool) *http.Transport {
 // direct connection. It fails rather than falling back while the app proxy is invalid.
 func ProxyFor(target *url.URL) (*url.URL, error) {
 	return proxyForRequest(&http.Request{URL: target})
+}
+
+// Managed reports whether the app proxy setting is in charge (managed mode);
+// false means the standard proxy environment variables are (standalone mode).
+func Managed() bool { return load().managed }
+
+// Resolve reports the proxy a request to target takes for the provider toggle
+// useProxy, nil meaning a direct connection. It is the selection the
+// transports of Transport make, for callers that describe or test a route.
+// The URL may carry credentials: never log it or send it to a client.
+func Resolve(target *url.URL, useProxy bool) (*url.URL, error) {
+	req := &http.Request{URL: target}
+	if useProxy {
+		return proxyForRequest(req)
+	}
+	return directProxyForRequest(req)
+}
+
+// Routes a request can take, as named in logs and diagnostics.
+const (
+	RouteDirect  = "direct"
+	RouteProxy   = "proxy"
+	RouteInvalid = "invalid"
+)
+
+// Route names the route Resolve selects, without the proxy address.
+func Route(target *url.URL, useProxy bool) string {
+	proxy, err := Resolve(target, useProxy)
+	switch {
+	case err != nil:
+		return RouteInvalid
+	case proxy != nil:
+		return RouteProxy
+	}
+	return RouteDirect
+}
+
+// Mode names the current mode in logs and diagnostics.
+func Mode() string {
+	if Managed() {
+		return "managed"
+	}
+	return "standalone"
 }
 
 type ctxKey struct{}

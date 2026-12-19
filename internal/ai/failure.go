@@ -2,6 +2,8 @@ package ai
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf8"
+
+	"github.com/Stack-Cairn/K-brain/internal/netproxy"
 )
 
 // Kinds of a failed model request, as reported in ErrorDetail.Kind.
@@ -38,6 +42,146 @@ type ErrorDetail struct {
 	// ProviderMessage is the provider's own short error message with
 	// credentials removed, when one could be read.
 	ProviderMessage string `json:"provider_message,omitempty"`
+	// Stage is the step of the request that failed, one of the Stage*
+	// constants; empty when it cannot be told.
+	Stage string `json:"stage,omitempty"`
+}
+
+// Stages of a failed model request, as reported in ErrorDetail.Stage.
+const (
+	StageDNS     = "dns"
+	StageConnect = "connect"
+	StageTLS     = "tls"
+	StageProxy   = "proxy"
+	StageHTTP    = "http"
+	StageStream  = "stream"
+)
+
+// FailureStage names the step of a model request that err came from: resolving
+// the host (dns), opening the connection (connect), the TLS handshake or
+// certificate check (tls), the app proxy (proxy), an HTTP error status (http),
+// or a response that started and then broke off (stream). It is "" for errors
+// that do not say, such as a deadline, or a connection closed before any
+// response arrived.
+func FailureStage(err error) string {
+	if err == nil {
+		return ""
+	}
+	if _, ok := errors.AsType[*HTTPError](err); ok {
+		return StageHTTP
+	}
+	if _, ok := errors.AsType[*ProviderStreamError](err); ok {
+		return StageStream
+	}
+	if _, ok := StreamStall(err); ok {
+		return StageStream
+	}
+	if errors.Is(err, netproxy.ErrInvalidProxy) {
+		return StageProxy
+	}
+	if _, ok := errors.AsType[*netproxy.TunnelError](err); ok {
+		return StageProxy
+	}
+	// The transport wraps every failure to reach or negotiate with a proxy in
+	// one of these operations, whatever went wrong underneath.
+	for op := range opErrors(err) {
+		if op.Op == "proxyconnect" || strings.HasPrefix(op.Op, "socks") {
+			return StageProxy
+		}
+	}
+	if tlsFailure(err) {
+		return StageTLS
+	}
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return StageDNS
+	}
+	for op := range opErrors(err) {
+		if op.Op == "dial" {
+			return StageConnect
+		}
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || connectionBroken(err) {
+		// A *url.Error is the HTTP client failing before it had a response:
+		// the connection closed during the handshake or while the request was
+		// sent, which the error does not tell apart.
+		if _, ok := errors.AsType[*url.Error](err); ok {
+			return ""
+		}
+		return StageStream
+	}
+	return ""
+}
+
+// opErrors yields every *net.OpError in err's chain, outermost first.
+func opErrors(err error) func(yield func(*net.OpError) bool) {
+	return func(yield func(*net.OpError) bool) {
+		for err != nil {
+			op, ok := errors.AsType[*net.OpError](err)
+			if !ok || !yield(op) {
+				return
+			}
+			err = op.Err
+		}
+	}
+}
+
+func tlsFailure(err error) bool {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.AlertError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*tls.ECHRejectionError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.SystemRootsError](err); ok {
+		return true
+	}
+	// Handshake failures the standard library reports as plain text: alerts
+	// from the peer ("remote error: tls: …"), protocol errors ("tls: …"), the
+	// transport's handshake timeout, and a server that answered the handshake
+	// in plain HTTP, which net/http reports in place of the record error. Only
+	// errors of a connection are read this way: any other text may mention TLS
+	// without being a handshake.
+	_, fromClient := errors.AsType[*url.Error](err)
+	_, fromConn := errors.AsType[*net.OpError](err)
+	if !fromClient && !fromConn {
+		return false
+	}
+	text := err.Error()
+	return strings.Contains(text, "tls: ") || strings.Contains(text, "x509: ") || strings.Contains(text, "TLS handshake timeout") ||
+		strings.Contains(text, "server gave HTTP response to HTTPS client")
+}
+
+// Winsock's codes for a connection reset or aborted by the peer. On Windows
+// the errors of a socket carry these numbers, which errors.Is does not match
+// against syscall.ECONNRESET and syscall.ECONNABORTED.
+const (
+	wsaECONNABORTED syscall.Errno = 10053
+	wsaECONNRESET   syscall.Errno = 10054
+)
+
+// connectionBroken reports a connection the peer reset, aborted or closed
+// while it was in use.
+func connectionBroken(err error) bool {
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	errno, ok := errors.AsType[syscall.Errno](err)
+	return ok && (errno == wsaECONNRESET || errno == wsaECONNABORTED)
 }
 
 // ProviderStreamError is an error the provider reported inside a stream
@@ -64,6 +208,12 @@ var secretLike = regexp.MustCompile(`(?i)\b(?:sk|pk|rk|ak|key|token|bearer)[-_][
 // ClassifyError describes err for clients. secrets are literal values (API
 // keys, header values) that must never appear in the provider message.
 func ClassifyError(err error, secrets ...string) ErrorDetail {
+	out := classifyError(err, secrets...)
+	out.Stage = FailureStage(err)
+	return out
+}
+
+func classifyError(err error, secrets ...string) ErrorDetail {
 	if err == nil {
 		return ErrorDetail{Kind: FailureUnknown}
 	}
@@ -83,7 +233,7 @@ func ClassifyError(err error, secrets ...string) ErrorDetail {
 	if _, ok := StreamStall(err); ok {
 		return ErrorDetail{Kind: FailureTimeout}
 	}
-	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || connectionBroken(err) {
 		return ErrorDetail{Kind: FailureConnectionLost}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {

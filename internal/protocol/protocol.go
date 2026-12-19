@@ -792,6 +792,10 @@ type ErrorDetail struct {
 	// ProviderMessage is the provider's own message, at most 200 characters,
 	// with credentials removed.
 	ProviderMessage string `json:"provider_message,omitempty"`
+	// Stage is the step of the request that failed: dns, connect, tls, proxy,
+	// http or stream. Absent when it cannot be told (capability
+	// error_detail_stage); clients ignore other values.
+	Stage string `json:"stage,omitempty"`
 }
 
 // FromAIErrorDetail converts a model failure classification.
@@ -799,14 +803,14 @@ func FromAIErrorDetail(d *ai.ErrorDetail) *ErrorDetail {
 	if d == nil {
 		return nil
 	}
-	return &ErrorDetail{Kind: d.Kind, UpstreamStatus: d.UpstreamStatus, ProviderMessage: d.ProviderMessage}
+	return &ErrorDetail{Kind: d.Kind, UpstreamStatus: d.UpstreamStatus, ProviderMessage: d.ProviderMessage, Stage: d.Stage}
 }
 
 func (d *ErrorDetail) toAI() *ai.ErrorDetail {
 	if d == nil {
 		return nil
 	}
-	return &ai.ErrorDetail{Kind: d.Kind, UpstreamStatus: d.UpstreamStatus, ProviderMessage: d.ProviderMessage}
+	return &ai.ErrorDetail{Kind: d.Kind, UpstreamStatus: d.UpstreamStatus, ProviderMessage: d.ProviderMessage, Stage: d.Stage}
 }
 
 type CreateSessionRequest struct {

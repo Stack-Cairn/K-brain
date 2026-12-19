@@ -171,6 +171,17 @@ type healthCapabilities struct {
 	// RoleAvatarIcons is 1 where a role's avatar accepts icon, an icon name,
 	// next to glyph and color, and role snapshots and summaries carry it.
 	RoleAvatarIcons int `json:"role_avatar_icons"`
+	// ProviderProbe is 1 where POST /v1/settings/providers/{id}/probe tests a
+	// provider step by step (dns, connect, tls, models, chat) and reports
+	// the address class, the proxy route and the first failure.
+	ProviderProbe int `json:"provider_probe"`
+	// DiagnosticsLogs is 1 where GET /v1/diagnostics/logs returns the
+	// redacted ends of k-brain.log and k-brain.log.1 to loopback clients.
+	DiagnosticsLogs int `json:"diagnostics_logs"`
+	// ErrorDetailStage is 1 where error_detail may carry stage (dns, connect,
+	// tls, proxy, http, stream) and a failed run writes a model.request line
+	// to k-brain.log.
+	ErrorDetailStage int `json:"error_detail_stage"`
 }
 
 // healthRunSandboxV1 describes per-run sandboxing (options.sandbox). Clients
@@ -303,6 +314,9 @@ func (s *Server) health() healthResponse {
 			SessionRoles:                1,
 			AgentRoles:                  1,
 			RoleAvatarIcons:             1,
+			ProviderProbe:               1,
+			DiagnosticsLogs:             1,
+			ErrorDetailStage:            1,
 		},
 		HostBridge: s.hostBridge.status(),
 	}

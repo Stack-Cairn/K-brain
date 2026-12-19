@@ -61,10 +61,12 @@ VITE_KBRAIN_TOKEN=<backend-token>
 | --- | --- | --- |
 | GET | `/v1/health` | 健康状态与协议版本 |
 | GET | `/v1/debug/stacks` | 把所有 goroutine 的调用栈写到 `k-brain.log` 所在目录的 `stacks-<时间>-<pid>.txt`，返回 `{"path":...}`；只接受本机回环地址，不获取会话锁，backend 卡住时也能用（见用户指南《故障排查》） |
+| GET | `/v1/diagnostics/logs` | 返回 `k-brain.log` 与 `k-brain.log.1` 脱敏后的尾部，供诊断信息导出使用；只接受本机回环地址；见下文“连接探测与诊断日志”，`capabilities.diagnostics_logs` 表示支持 |
 | GET | `/v1/models` | 当前后端模型路由目录 |
 | POST | `/v1/sandbox/setup` | 在 Windows 上通过 UAC 安装或修复沙箱账户（`sandbox-user`），返回 setup 状态与新的 `run_sandbox`；`capabilities.sandbox_setup` 表示支持 |
 | GET / PUT | `/v1/settings` | 读取脱敏配置 / 原子持久化供应商、模型与默认选择；记忆开关 `memory` 与记忆整理计划 `memoryOrganizer` 也在这里 |
 | POST | `/v1/settings/providers/{id}/models` | 用已保存的供应商（可被请求体里的草稿地址、key、请求头覆盖）向上游拉取模型列表，返回 `{version,provider,models}`；失败时见下文“模型发现失败” |
+| POST | `/v1/settings/providers/{id}/probe` | 分步测试供应商连接（DNS、TCP、TLS、模型列表、一次最小对话请求），请求体与模型发现的草稿相同，另加可选 `model`；能探测时一律返回 200，失败写在 `steps` 里；见下文“连接探测与诊断日志”，`capabilities.provider_probe` 表示支持 |
 | GET | `/v1/usage/stats` | 所有工作区会话的跨会话用量统计（按天、按模型，含连续天数与费用）；`days`、`tz` 与口径见下文，`capabilities.usage_stats` 表示支持 |
 | GET / PUT | `/v1/mcp` | 读取脱敏 MCP 配置 / 原子持久化并 reload stdio/http servers |
 | POST | `/v1/mcp/reload` | 从 K-brain-owned MCP 配置重建 live manager |
@@ -193,8 +195,67 @@ CLI 可用 `-config FILE -session-dir DIR` 指定配置与存储目录；省略�
 - `kind`：`invalid_api_key`（上游 401/403）、`not_found`（404，地址或模型名不对）、`rate_limited`（429，或流内的限流/配额错误）、`context_limit`（上游判定提示超出上下文窗口）、`bad_request`（其他 4xx）、`server_error`（5xx，或流内的 overloaded/busy/internal 类错误）、`timeout`（408/504、请求超时、流长时间无数据）、`connection_lost`（流没有完成事件就结束、连接被重置）、`unreachable`（连接被拒、DNS、TLS 等，没有拿到响应）、`provider_error`（供应商在流里返回的其他错误）、`unknown`（不是模型请求造成的失败或无法识别）。客户端把未列出的取值当 `unknown`。
 - `upstream_status`：上游 HTTP 状态码（整数），只在上游回了错误状态码时出现。
 - `provider_message`：可选，供应商自己的错误说明（HTTP 错误体里的 `error.message`、`error`、`message` 或 `detail`，或流内错误的 message），合并空白、最多 200 个字符，去掉该供应商配置的 key、请求头值以及形似凭据的词；HTML 等非 JSON 错误体不带。
+- `stage`：可选（`capabilities.error_detail_stage: 1`），请求失败在哪一步：`dns`（主机名解析失败）、`connect`（TCP 连接失败，如被拒绝、超时）、`tls`（TLS 握手或证书校验失败）、`proxy`（应用代理配置无效，连接代理失败，或代理拒绝建立隧道，即 CONNECT 返回非 2xx、SOCKS 协商失败）、`http`（上游返回了错误状态码）、`stream`（响应开始后中断：流内错误、流没有完成事件就结束、流长时间无数据、读取时连接被重置，Windows 上的 10053/10054 同样识别）。无法判断时不带该字段，例如整体超时，或连接在拿到任何响应之前被关闭（错误文本区分不出是握手阶段还是发送阶段）。它与 `kind` 独立：`kind:"unreachable"` 可以对应 `dns`、`connect`、`tls`、`proxy` 中任一个。客户端忽略未列出的取值。
 
-示例：`run.failed` 为 `{"state":"failed","error":"401 Unauthorized: {…}","error_detail":{"kind":"invalid_api_key","upstream_status":401,"provider_message":"Incorrect API key provided: [redacted]"}}`；流中途断开时为 `{"state":"failed","error":"Chat Completions stream ended before a completion event: unexpected EOF","error_detail":{"kind":"connection_lost"}}`。`error_detail` 只用于展示，不发给模型。分类与模型发现失败（上文 `errorCode`）共用同一套判断和脱敏，但取值集合不同：运行失败把发现接口的 `upstream_error` 细分为上面的种类。旧客户端忽略该字段；旧版后端读到时丢弃。
+示例：`run.failed` 为 `{"state":"failed","error":"401 Unauthorized: {…}","error_detail":{"kind":"invalid_api_key","upstream_status":401,"provider_message":"Incorrect API key provided: [redacted]","stage":"http"}}`；流中途断开时为 `{"state":"failed","error":"Chat Completions stream ended before a completion event: unexpected EOF","error_detail":{"kind":"connection_lost","stage":"stream"}}`。`error_detail` 只用于展示，不发给模型。分类与模型发现失败（上文 `errorCode`）共用同一套判断和脱敏，但取值集合不同：运行失败把发现接口的 `upstream_error` 细分为上面的种类。旧客户端忽略该字段；旧版后端读到时丢弃。
+
+运行失败的日志（`capabilities.error_detail_stage: 1`）：每次运行以模型请求失败结束时，后端在重试用尽之后向 `k-brain.log` 写一行 `model.request`，重试过程不写：
+
+```
+<RFC3339> model.request    pid=<pid> provider=<id> api=<kind> host=<host[:port]> proxy=<managed|standalone>/<direct|proxy|invalid> kind=<kind> stage=<stage|-> status=<code|-> err=<错误文本>
+```
+
+`provider` 里的空白写成 `_`；`host` 取实际请求地址的主机和端口，不含路径与查询串；发生故障切换时，`provider`、`api`、`host`、`proxy` 写的是最后一次请求所用的供应商，也就是返回这个错误的那一个；`proxy` 的前半段是代理模式（LiveAgent 托管 / 读环境变量），后半段是这个供应商的请求走直连、走代理还是代理配置无效，不写代理地址；`err` 是合并成一行的错误文本，去掉 URL 查询串、已配置的 key 与凭据类请求头的值以及形似凭据的内容，代理的主机和端口替换成 `[proxy]`，最多 500 个字符；上游返回错误状态码时 `err` 只写状态行，后面可跟 `error_detail.provider_message`（如 `401 Unauthorized: Incorrect API key provided: [redacted]`），不写响应体。`error_detail.kind` 为 `unknown` 的失败（不是模型请求造成的）不写这一行。请求体、响应体、代理地址和密钥不写入日志。
+
+### 连接探测与诊断日志（`capabilities.provider_probe: 1`、`capabilities.diagnostics_logs: 1`）
+
+`POST /v1/settings/providers/{id}/probe` 的请求体与 `POST /v1/settings/providers/{id}/models` 相同（已保存的供应商叠加草稿字段；`{id}` 可以是没保存过的 ID，如 `draft`，此时必须带 `baseUrl`），另加可选字符串 `model`（至多 256 个字符，不含控制字符）。只接受 POST。未知字段、地址无效、ID 不一致返回 400，供应商不存在且没有 `baseUrl` 返回 404，没有可用的 key 返回 400（`provider credentials or endpoint are not configured`）。其余情况返回 200：
+
+```json
+{
+  "providerId": "abc",
+  "endpoint": "https://host:8443",
+  "addressClass": "private",
+  "proxy": {"mode": "managed", "route": "direct", "useSystemProxy": false},
+  "tls": {"version": "TLS 1.3", "issuer": "CN=Example CA", "subject": "CN=host", "notAfter": "2027-01-01T00:00:00Z"},
+  "steps": [
+    {"name": "dns", "ok": true, "skipped": false, "durationMs": 3, "detail": "2 addresses: 192.168.1.20, fd00::20"},
+    {"name": "connect", "ok": true, "skipped": false, "durationMs": 12},
+    {"name": "tls", "ok": true, "skipped": false, "durationMs": 40, "detail": "TLS 1.3"},
+    {"name": "models", "ok": false, "skipped": false, "durationMs": 55, "error": "404 Not Found: {…}", "errorCode": "not_found", "status": 404},
+    {"name": "chat", "ok": true, "skipped": false, "durationMs": 320, "detail": "model gpt-4o-mini"}
+  ],
+  "ok": false
+}
+```
+
+- `endpoint`：供应商地址的 scheme、主机和端口。
+- `addressClass`：`loopback`（`localhost`、`*.localhost`、回环 IP）、`private`（RFC 1918、100.64.0.0/10、链路本地、IPv6 唯一本地地址、`.local` 与 `.lan` 主机名）、`public`、`unknown`。主机名本身看不出类别时，直连路由按解析到的地址判断（有回环地址算 `loopback`，有内网地址算 `private`）；走代理时后端不自己解析目标主机名，这类主机名是 `unknown`。
+- `proxy`：`mode` 为 `managed`（LiveAgent 传入了应用代理设置）或 `standalone`（读 `HTTPS_PROXY` 等环境变量）；`route` 为这个供应商的请求实际走的路由：`direct`、`proxy`、`invalid`（应用代理已启用但配置无效，走代理的请求全部失败，不回退直连）；`useSystemProxy` 是供应商的开关。响应里没有代理地址。
+- `steps`：固定 5 项，顺序为 `dns`、`connect`、`tls`、`models`、`chat`。每项有 `name`、`ok`、`skipped`；没跳过的步骤带 `durationMs`；`detail` 是可选的说明文字；失败的步骤带 `error`（脱敏后的错误文本，一行，最多 500 个字符，代理的主机和端口替换成 `[proxy]`）和 `errorCode`（取值同 `error_detail.kind`），`models` 与 `chat` 在上游回了状态码时带 `status`。跳过的步骤 `ok` 为 `false`、`skipped` 为 `true`。
+- `dns`、`connect`、`tls` 三步用供应商请求所用传输层的副本建立一条连接（同一套代理选择、系统根证书和 SNI），按连接过程的事件计时。主机是 IP 时 `dns` 的 `detail` 为 `no lookup needed`。走代理时 `dns` 与 `connect` 描述的是到代理的连接，`detail` 里有 `via proxy`，不列出代理的地址；连上代理但代理没能打通到目标的隧道时（CONNECT 被拒、SOCKS 协商失败），`detail` 为 `proxy tunnel failed, via proxy`：`https://` 地址记在 `tls` 步骤，明文 `http://` 地址没有 `tls` 步骤，记在 `connect` 步骤。应用代理配置无效时 `dns` 跳过，`connect` 失败。明文 `http://` 地址的 `tls` 步骤跳过，`detail` 为 `plain http`。这三步共用 15 秒上限。建立连接时会向地址根路径发出一个 `HEAD` 请求，连接就绪后立即取消，不读取响应。
+- `tls`：握手成功时才有，内容是协商的协议版本和叶子证书的签发者、主体、到期时间（UTC）。
+- `models` 与 `chat` 通过对话所用的同一个客户端发出（代理路由、请求头、地址补全规则都相同），各请求一次，不重试。前面的连接步骤失败时两者都跳过。`models` 失败但上游回了 HTTP 响应时 `chat` 仍然执行（不少中转站没有模型列表接口，返回错误状态码或自己的网页）；`models` 没拿到任何 HTTP 响应时 `chat` 跳过。
+- `chat` 用请求里的 `model`；没给时取该供应商第一个启用的模型（按 `modelOrder`，其次是 `activeModels` 的顺序；没有 `activeModels` 时取已保存模型里按名字排序的第一个），跳过只输出图像的模型和名字表明不是对话模型的模型（名字含 `embed`、`rerank`、`tts`、`whisper`、`image`、`dall-e`、`moderation`、`babbage`、`davinci-002`）；没有可用模型时跳过，`detail` 为 `no chat model is enabled`。请求是一条内容为 `ping` 的用户消息，与真实对话一样用流式请求，输出上限 1 个 token（Responses API 的下限是 16，用 16）。收到第一段文本、思考或工具调用后后端关闭这条流，算成功；回复因输出上限被截断也算成功。
+- `ok`：没跳过的步骤全部成功。
+- 整个探测上限 30 秒。每次探测向 `k-brain.log` 写一行 `provider.probe`（`provider`、`api`、`host`、`proxy`、`address`、`ok`、`failed=<第一个失败的步骤|->`）。
+
+`GET /v1/diagnostics/logs` 返回日志尾部：
+
+```json
+{
+  "files": [
+    {"name": "k-brain.log", "content": "…", "truncated": true, "originalBytes": 859552},
+    {"name": "k-brain.log.1", "content": "…", "truncated": false, "originalBytes": 1048613}
+  ]
+}
+```
+
+- 文件取自数据目录，`k-brain.log` 在前；不存在的文件不出现，两个都没有时 `files` 是空数组。
+- 每个文件取尾部至多 1 MiB，从一行的开头开始；`truncated` 表示 `content` 不是整个文件，`originalBytes` 是文件在磁盘上的大小。全部文件合计至多 3 MiB。非法 UTF-8 字节替换成 `?`。
+- 脱敏在后端进程内完成，行数和行的顺序不变。去掉的内容：所有已配置供应商的 key（以 `$VAR`、`${VAR}` 形式保存的 key 连同它解析出的值；`!命令` 形式不执行）和名字像凭据的请求头（如 `Authorization`、`X-Api-Key`）的值，其他请求头的值（如 `application/json`）保留；URL 里的 `user:password@`；`Bearer` / `Basic` 后面的凭据；JWT；`sk-`、`pk-`、`rk-`、`ak-`、`AIza`、`ghp_` 等前缀的密钥；`<32 位十六进制>.<密钥>` 形式的 key；查询串里的 `key`、`token`、`access_token`、`signature` 等参数值；名字以 `api_key`、`token`、`secret`、`password`、`authorization`、`cookie` 等结尾的 `name=value`、`name: value` 的值；由字母、数字、`_`、`-` 组成的 32 个字符以上的词，条件是长度达到 40，或其中有 30 个以上连续的字母数字（32 位十六进制 key、`hf_…` 等），词里的标准 UUID 不计入长度，所以会话 ID 和 `claude-sonnet-4-5-20250929-thinking` 这类模型名保留。替换成 `[redacted]`。用户主目录（正斜杠、反斜杠、JSON 转义的双反斜杠三种写法，Windows 下不区分大小写）折叠成 `~`，只在路径开头处折叠（前面是行首、空白、引号等，或 `file://`、`\\?\`），`/data/home/ann` 不受 `/home/ann` 影响。
+- 权限：与其他受保护接口一样需要 bearer token，并且和 `/v1/debug/stacks` 一样只接受本机回环地址的请求，其他来源返回 403。只接受 GET。
+
 
 模型交给后台的工作（`wait` 轮询、未设 `isolated` 的 `ManagedProcess` 进程、`background=true` 的子代理）在本轮正常结束后继续运行，结果作为下一轮送回；用户停止运行、关闭或删除会话时它们照常一起结束。后台子代理运行期间会话不算忙：用户可以照常发起并完成新的运行，编辑、分支、压缩与目标续跑也不等它；报告在某一轮进行中送达时插进这一轮，会话空闲时则启动唤醒运行，唤醒运行与用户运行冲突时通知留在队列里，等那一轮结束再送。只有会孤立或干扰子代理的操作要等它结束：切换模型或工作目录（会重建持有子代理的 Agent）和检查点回滚（子代理可能仍在写这些文件）返回 409 `session has a running background subagent`，运行时也不会被闲置回收。后端启动会话运行时，把存储里仍标为 running、却已没有进程在跑的子代理记为 error（`interrupted — k-brain exited before this subagent finished`），与 TUI 一致。后端自己送来的通知——`wait` 结果、进程退出、后台子代理与工作流报告，无论是插进正在进行的一轮，还是作为唤醒运行（`client_request_id` 以 `wake-` 开头）的用户消息——在 `user.message.appended` 和会话历史里带 `origin:"background"`，客户端把它显示为系统通知，而不是用户发的消息；用户自己写的消息不带该字段。这类消息不计为用户输入，不进输入历史，也不附加本轮时间前缀。旧客户端忽略该字段，显示与以前相同；旧版后端读到该字段直接忽略。
 

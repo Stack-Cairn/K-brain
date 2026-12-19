@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Stack-Cairn/K-brain/internal/ai"
@@ -214,6 +215,19 @@ type FailoverClient struct {
 	maxSwitches int
 	cacheKey    string
 	onRetry     func(ai.RetryEvent)
+	// attempted is the candidate the latest request went to.
+	attempted atomic.Pointer[failoverCandidate]
+}
+
+// LastAttempt reports the provider the latest request went to, as it was
+// configured when the queue was built, and the endpoint it used. After a
+// failover that is the provider whose error the caller got, not the primary.
+func (c *FailoverClient) LastAttempt() (name string, provider config.Provider, endpoint string, ok bool) {
+	candidate := c.attempted.Load()
+	if candidate == nil {
+		return "", config.Provider{}, "", false
+	}
+	return candidate.name, candidate.provider, candidate.client.Endpoint(), true
 }
 
 func (c *FailoverClient) Models(ctx context.Context) ([]ai.ModelInfo, error) {
@@ -266,6 +280,7 @@ func (c *FailoverClient) Complete(ctx context.Context, req ai.Request) (string, 
 	plan := c.plan(req.Model)
 	var last error
 	for i, candidate := range plan {
+		c.attempted.Store(&candidate)
 		ai.ObserveRuntimeDiagnostic(ctx, ai.RuntimeDiagnostic{Kind: "attempt", Provider: candidate.name, Endpoint: candidate.client.Endpoint(), Attempt: i + 1, TargetIndex: i})
 		previousErr := last
 		text, usage, err := candidate.client.Complete(ctx, candidate.request(req))
@@ -296,6 +311,7 @@ func (c *FailoverClient) Stream(ctx context.Context, req ai.Request, onText, onT
 	var lastUsage ai.Usage
 	var lastErr error
 	for i, candidate := range plan {
+		c.attempted.Store(&candidate)
 		ai.ObserveRuntimeDiagnostic(ctx, ai.RuntimeDiagnostic{Kind: "attempt", Provider: candidate.name, Endpoint: candidate.client.Endpoint(), Attempt: i + 1, TargetIndex: i})
 		previousErr := lastErr
 		committed := false
