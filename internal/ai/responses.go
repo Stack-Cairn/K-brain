@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 )
@@ -68,7 +69,53 @@ func (c *Responses) request(ctx context.Context, req Request, stream bool) (*htt
 	if err != nil {
 		return nil, err
 	}
-	return c.postJSON(ctx, "/responses", body, stream, nil)
+	resp, err := c.postJSON(ctx, "/responses", body, stream, nil)
+	reasoning, _ := payload["reasoning"].(map[string]any)
+	if err == nil || ctx.Err() != nil || reasoning["summary"] == nil || !summaryRejected(err) {
+		return resp, err
+	}
+	// Only an explicit parameter rejection before streaming is safe to replay.
+	// Keep the original effort, cache settings, tools and input intact.
+	delete(reasoning, "summary")
+	body, err = json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return c.postJSONOnce(ctx, "/responses", body, stream, nil)
+}
+
+func supportsReasoningSummary(model string) bool {
+	// Relays often prefix the model with a provider name.
+	name := strings.ToLower(strings.TrimSpace(model))
+	name = name[strings.LastIndexByte(name, '/')+1:]
+	return openAIReasoningModel(name) || strings.HasPrefix(name, "gpt-6")
+}
+
+func summaryRejected(err error) bool {
+	he, ok := errors.AsType[*HTTPError](err)
+	if !ok || (he.StatusCode != http.StatusBadRequest && he.StatusCode != http.StatusUnprocessableEntity) {
+		return false
+	}
+	var wire struct {
+		Error struct{ Param, Code, Message string }
+	}
+	if json.Unmarshal([]byte(he.Body), &wire) != nil {
+		return false
+	}
+	e := wire.Error
+	if e.Param != "" && e.Param != "reasoning.summary" {
+		return false
+	}
+	message := strings.ToLower(e.Message)
+	if e.Param == "" && !strings.Contains(message, "reasoning.summary") {
+		return false
+	}
+	switch e.Code {
+	case "unknown_parameter", "unsupported_parameter", "unsupported_value":
+		return true
+	}
+	return strings.Contains(message, "unknown parameter") || strings.Contains(message, "unrecognized parameter") ||
+		strings.Contains(message, "unsupported") || strings.Contains(message, "not supported") || strings.Contains(message, "does not support")
 }
 
 func responsesPayload(req Request, stream bool) (map[string]any, error) {
@@ -81,7 +128,11 @@ func responsesPayload(req Request, stream bool) (map[string]any, error) {
 		p["max_output_tokens"] = req.MaxTokens
 	}
 	if req.ReasoningEffort != "" {
-		p["reasoning"] = map[string]any{"effort": openAIEffort(req.Model, req.ReasoningEffort)}
+		reasoning := map[string]any{"effort": openAIEffort(req.Model, req.ReasoningEffort)}
+		if stream && !reasoningDisabled(req.ReasoningEffort) && supportsReasoningSummary(req.Model) && req.NativeSearchProvider != "xai" {
+			reasoning["summary"] = "auto"
+		}
+		p["reasoning"] = reasoning
 	}
 	if len(req.Tools) > 0 {
 		tools := make([]any, 0, len(req.Tools))

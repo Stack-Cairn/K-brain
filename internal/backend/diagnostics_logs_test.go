@@ -328,9 +328,9 @@ func TestModelRequestFailureLogLine(t *testing.T) {
 	s := &Server{settings: settings}
 
 	err := &ai.HTTPError{Status: "401 Unauthorized", StatusCode: 401, Body: "{\"error\":{\"message\":\"bad key " + key + "\"}}\n"}
-	s.logModelRequestFailure("my relay", nil, err, ai.ClassifyError(err, key))
+	s.logModelRequestFailure("my relay", nil, err, ai.ClassifyError(err, key), nil)
 	dns := &url.Error{Op: "Post", URL: "https://relay.example.com:8443/v1/responses?api_key=" + key, Err: errors.New("dial tcp: lookup relay.example.com: no such host")}
-	s.logModelRequestFailure("my relay", ai.New("https://other.example.net/v1", key), dns, ai.ErrorDetail{Kind: ai.FailureUnreachable, Stage: ai.StageDNS})
+	s.logModelRequestFailure("my relay", ai.New("https://other.example.net/v1", key), dns, ai.ErrorDetail{Kind: ai.FailureUnreachable, Stage: ai.StageDNS}, nil)
 
 	lines := logged("model.request")
 	if len(lines) != 2 {
@@ -401,9 +401,9 @@ func TestModelRequestFailureLogLineLeavesOutTheResponseBody(t *testing.T) {
 	s := &Server{}
 	const echoed = "the user's private prompt text"
 	page := &ai.HTTPError{Status: "500 Internal Server Error", StatusCode: 500, Body: "<html>upstream failed while handling: " + echoed + "</html>"}
-	s.logModelRequestFailure("p", nil, page, ai.ClassifyError(page))
+	s.logModelRequestFailure("p", nil, page, ai.ClassifyError(page), nil)
 	echo := &ai.HTTPError{Status: "400 Bad Request", StatusCode: 400, Body: `{"error":{"message":"invalid request"},"request":{"messages":[{"role":"user","content":"` + echoed + `"}]}}`}
-	s.logModelRequestFailure("p", nil, echo, ai.ClassifyError(echo))
+	s.logModelRequestFailure("p", nil, echo, ai.ClassifyError(echo), nil)
 
 	lines := logged("model.request")
 	if len(lines) != 2 || !strings.HasSuffix(lines[0], " status=500 err=500 Internal Server Error") || !strings.HasSuffix(lines[1], " status=400 err=400 Bad Request: invalid request") {
@@ -428,9 +428,9 @@ func TestModelRequestFailureLogLineHidesTheProxy(t *testing.T) {
 	}, Models: map[string]config.Model{}}, nil)
 	s := &Server{settings: settings}
 	err := &url.Error{Op: "Post", URL: "https://relay.example.com/v1/chat/completions", Err: &net.OpError{Op: "proxyconnect", Net: "tcp", Err: errors.New("dial tcp 10.9.8.7:7890: connect: connection refused")}}
-	s.logModelRequestFailure("p", nil, err, ai.ClassifyError(err))
+	s.logModelRequestFailure("p", nil, err, ai.ClassifyError(err), nil)
 	socks := &url.Error{Op: "Post", URL: "https://relay.example.com/v1/chat/completions", Err: errors.New("socks connect tcp 10.9.8.7:7890->relay.example.com:443: unknown error host unreachable")}
-	s.logModelRequestFailure("p", nil, socks, ai.ErrorDetail{Kind: ai.FailureUnreachable, Stage: ai.StageProxy})
+	s.logModelRequestFailure("p", nil, socks, ai.ErrorDetail{Kind: ai.FailureUnreachable, Stage: ai.StageProxy}, nil)
 
 	lines := logged("model.request")
 	if len(lines) != 2 || !strings.Contains(lines[0], " proxy=managed/proxy kind=unreachable stage=proxy ") || !strings.Contains(lines[0], "dial tcp [proxy]: connect: connection refused") || !strings.Contains(lines[1], "socks connect tcp [proxy]->relay.example.com:443") {

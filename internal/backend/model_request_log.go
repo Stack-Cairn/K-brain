@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Stack-Cairn/K-brain/internal/ai"
 	"github.com/Stack-Cairn/K-brain/internal/config"
@@ -58,16 +59,34 @@ type attemptReporter interface {
 	LastAttempt() (name string, provider config.Provider, endpoint string, ok bool)
 }
 
+type failedModelRequest struct {
+	err                         error
+	started, lastAttempt, ended time.Time
+}
+
+// The model call includes retries. The last transport attempt starts at
+// GetConn, which custom transports may not report. Omit unavailable times.
+func (r *failedModelRequest) logFields(err error) string {
+	if r == nil || !errors.Is(err, r.err) {
+		return ""
+	}
+	fields := fmt.Sprintf(" duration_ms=%d", r.ended.Sub(r.started).Milliseconds())
+	if !r.lastAttempt.IsZero() {
+		fields += fmt.Sprintf(" last_attempt_ms=%d", r.ended.Sub(r.lastAttempt).Milliseconds())
+	}
+	return fields
+}
+
 // logModelRequestFailure writes the model.request line of a run that failed:
 //
-//	provider=<id> api=<kind> host=<host[:port]> proxy=<mode>/<route> kind=<kind> stage=<stage|-> status=<code|-> err=<text>
+//	provider=<id> api=<kind> host=<host[:port]> proxy=<mode>/<route> [duration_ms=N] [last_attempt_ms=N] kind=<kind> stage=<stage|-> status=<code|-> err=<text>
 //
 // The text is one line of at most 500 characters with credentials, URL query
 // strings and the proxy's address removed; for an HTTP error status it is the
 // status and the provider's short message. Request and response bodies, the
 // proxy address and keys are never written. After a failover the line
 // describes the provider whose request failed, not the one the run selected.
-func (s *Server) logModelRequestFailure(provider string, client ai.Client, err error, detail ai.ErrorDetail) {
+func (s *Server) logModelRequestFailure(provider string, client ai.Client, err error, detail ai.ErrorDetail, request *failedModelRequest) {
 	var p config.Provider
 	if s.settings != nil {
 		if cfg := s.settings.Snapshot(); cfg != nil {
@@ -108,6 +127,6 @@ func (s *Server) logModelRequestFailure(provider string, client ai.Client, err e
 		}
 		text = redact.line(text)
 	}
-	logEvent("model.request", fmt.Sprintf("provider=%s api=%s host=%s proxy=%s kind=%s stage=%s status=%s err=%s",
-		logField(provider), logField(effectiveAPI(p)), logField(host), proxy, logField(detail.Kind), logField(detail.Stage), status, text))
+	logEvent("model.request", fmt.Sprintf("provider=%s api=%s host=%s proxy=%s%s kind=%s stage=%s status=%s err=%s",
+		logField(provider), logField(effectiveAPI(p)), logField(host), proxy, request.logFields(err), logField(detail.Kind), logField(detail.Stage), status, text))
 }

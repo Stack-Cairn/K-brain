@@ -31,8 +31,8 @@ func (a *Agent) appendInterruptedReply(ctx context.Context, msg ai.Message, usag
 		return
 	}
 	switch {
-	case msg.StopReason == ai.StopReasonCancelled && ctx.Err() != nil:
-	case msg.StopReason == ai.StopReasonError && msg.Error != "" && ctx.Err() == nil:
+	case msg.StopReason == ai.StopReasonCancelled && ctx.Err() == context.Canceled:
+	case msg.StopReason == ai.StopReasonError && msg.Error != "" && ctx.Err() != context.Canceled:
 	default:
 		return
 	}
