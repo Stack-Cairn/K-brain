@@ -90,7 +90,7 @@ func (a *Agent) streamObserved(ctx context.Context, request ai.Request, ev Event
 	if err != nil {
 		// Clients return no message on error. A user stop or a failed stream
 		// keeps what was already streamed so the turn loop can record it.
-		if ctx.Err() != nil {
+		if ctx.Err() == context.Canceled {
 			message = partial.message(ai.StopReasonCancelled, "")
 		} else {
 			message = partial.message(ai.StopReasonError, err.Error())

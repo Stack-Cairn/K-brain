@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -73,7 +74,8 @@ func TestReviewModelRequestLineWithoutFailoverIsUnchanged(t *testing.T) {
 	lines := logged("model.request")
 	host := strings.TrimPrefix(primary.URL, "http://")
 	want := "provider=primary api=" + ai.APIChatCompletions + " host=" + host + " proxy=" + netproxy.Mode() + "/direct kind=server_error stage=http status=503 err=503 Service Unavailable: temporary upstream"
-	if len(lines) != 1 || lines[0] != want {
+	timing := regexp.MustCompile(` duration_ms=\d+ last_attempt_ms=\d+`)
+	if len(lines) != 1 || !timing.MatchString(lines[0]) || timing.ReplaceAllString(lines[0], "") != want {
 		t.Fatalf("lines = %q\nwant   %q", lines, want)
 	}
 }
@@ -95,7 +97,7 @@ func TestReviewModelRequestLineKeepsADirectProviderAddressThatContainsTheProxyHo
 	}, Models: map[string]config.Model{}}, nil)
 	s := &Server{settings: settings}
 	err := &url.Error{Op: "Post", URL: "http://10.0.0.15:8000/v1/chat/completions", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}}
-	s.logModelRequestFailure("lan", nil, err, ai.ClassifyError(err))
+	s.logModelRequestFailure("lan", nil, err, ai.ClassifyError(err), nil)
 	lines := logged("model.request")
 	if len(lines) != 1 || !strings.Contains(lines[0], " proxy=managed/direct ") {
 		t.Fatalf("lines = %q", lines)

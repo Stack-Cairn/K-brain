@@ -44,9 +44,9 @@ func (t *thoughtText) String() string {
 
 // responsesReasoningText is the readable text of stored Responses reasoning
 // items: their summary parts, or their reasoning_text content when there is
-// no summary. Encrypted-only items have none.
-func responsesReasoningText(blocks []json.RawMessage) string {
-	var parts []string
+// no summary. Only explicit summary text can be sent as a new live event.
+func responsesReasoningText(blocks []json.RawMessage) (stored, summary string) {
+	var parts, summaries []string
 	for _, raw := range blocks {
 		var item struct {
 			Type    string `json:"type"`
@@ -65,6 +65,7 @@ func responsesReasoningText(blocks []json.RawMessage) string {
 		for _, s := range item.Summary {
 			if strings.TrimSpace(s.Text) != "" {
 				parts = append(parts, s.Text)
+				summaries = append(summaries, s.Text)
 				found = true
 			}
 		}
@@ -77,5 +78,5 @@ func responsesReasoningText(blocks []json.RawMessage) string {
 			}
 		}
 	}
-	return strings.Join(parts, "\n\n")
+	return strings.Join(parts, "\n\n"), strings.Join(summaries, "\n\n")
 }

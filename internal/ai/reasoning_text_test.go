@@ -131,14 +131,14 @@ func TestResponsesReasoningFromFinishedItem(t *testing.T) {
 	if msg.Content != "done" {
 		t.Fatalf("content = %q", msg.Content)
 	}
-	if live.Len() != 0 {
-		t.Fatalf("finished item replayed as live thinking: %q", live.String())
+	if live.String() != "weighed the options" {
+		t.Fatalf("expected one live summary, got %q", live.String())
 	}
 
 	srv = streamFixture(t,
 		`{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","id":"rs","summary":[],"content":[{"type":"reasoning_text","text":"raw chain"}]},{"type":"message","content":[{"type":"output_text","text":"done"}]}]}}`,
 	)
-	msg, _, err = NewResponses(srv.URL, "key").Stream(t.Context(), Request{Model: "model"}, nil, nil, nil)
+	msg, _, err = NewResponses(srv.URL, "key").Stream(t.Context(), Request{Model: "model"}, nil, func(string) { t.Error("unexpected non-summary event") }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

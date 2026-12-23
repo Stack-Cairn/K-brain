@@ -33,6 +33,7 @@ func waitStreamed(t *testing.T, streamed chan struct{}) {
 }
 
 func TestServerCancelledRunPersistsStreamedReply(t *testing.T) {
+	logged := captureLogEvents(t)
 	store, err := session.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +49,9 @@ func TestServerCancelledRunPersistsStreamedReply(t *testing.T) {
 	events := waitForRun(t, httpServer.URL, sess.ID, 0)
 	if len(events) == 0 || events[len(events)-1].Type != protocol.EventRunCancelled {
 		t.Fatalf("cancel events = %+v", events)
+	}
+	if lines := logged("model.request"); len(lines) != 0 {
+		t.Fatalf("user stop logged as a failure: %q", lines)
 	}
 	// Released desktop builds merge an assistant.message.created into the streamed
 	// copy; history is where the stopped reply is read from.

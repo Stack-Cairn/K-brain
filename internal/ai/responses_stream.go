@@ -290,9 +290,13 @@ func (c *Responses) streamAttempt(ctx context.Context, req Request, onText, onTh
 			}
 			msg.Reasoning = thought.String()
 			if msg.Reasoning == "" && msg.Replay != nil {
-				// No reasoning was streamed as deltas; keep the summary the
-				// finished reasoning items carry.
-				msg.Reasoning = responsesReasoningText(msg.Replay.Blocks)
+				// The live assistant event omits thinking blocks. Send a final-only
+				// summary once, never the replay content or an encrypted item.
+				var summary string
+				msg.Reasoning, summary = responsesReasoningText(msg.Replay.Blocks)
+				if summary != "" && onThink != nil && !reasoningDisabled(req.ReasoningEffort) {
+					onThink(summary)
+				}
 			}
 			if finalText != "" && strings.HasPrefix(finalText, msg.Content) {
 				delta := strings.TrimPrefix(finalText, msg.Content)

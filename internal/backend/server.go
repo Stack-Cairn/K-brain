@@ -1929,7 +1929,8 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 			return nil
 		})
 	}
-	ctx = agent.WithRequestObserver(ctx, &trajectoryObserver{rt: rt, runID: runID})
+	requests := &trajectoryObserver{rt: rt, runID: runID}
+	ctx = agent.WithRequestObserver(ctx, requests)
 	if in.Snapshot != "" {
 		ctx = agent.WithTurnSnapshot(ctx, ai.PromptSnapshot{Source: "turn-command", Text: "\n\n" + in.Snapshot})
 	}
@@ -2047,7 +2048,10 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	}
 	toolOutput.close()
 	progress.phase("persisting")
-	cancelled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	// net/http's Client.Timeout also matches DeadlineExceeded, even when the
+	// run context is still live. Keep its failed reply, diagnostics and terminal
+	// on the same path. A stop or backend shutdown still cancels the run.
+	cancelled := errors.Is(err, context.Canceled)
 	cancelReason := ""
 	if cancelled && errors.Is(context.Cause(ctx), errBackendShutdown) {
 		cancelReason = ai.CancelReasonShutdown
@@ -2060,12 +2064,6 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 	if err != nil && !cancelled {
 		detail := ai.ClassifyError(err, s.providerLiteralSecrets(rt.agent.Provider)...)
 		failure = &detail
-		// One line per run that a model request failed, after the retries: the
-		// diagnostics export reads k-brain.log. Failures that are not a model
-		// request (kind unknown) are not written as one.
-		if detail.Kind != ai.FailureUnknown {
-			s.logModelRequestFailure(rt.agent.Provider, rt.agent.Client, err, detail)
-		}
 		messages := rt.agent.MessagesSnapshot()
 		currentAssistantCount := 0
 		latestAssistant := -1
@@ -2078,7 +2076,16 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 				latestAssistant = i
 			}
 		}
-		if latestAssistant >= 0 && messages[latestAssistant].StopReason == ai.StopReasonError {
+		partial := latestAssistant >= 0 && messages[latestAssistant].StopReason == ai.StopReasonError
+		if partial && detail.Kind == ai.FailureTimeout && detail.Stage == "" {
+			detail.Stage = ai.StageStream
+		}
+		// One redacted model.request per failure after all attempts. Don't
+		// attribute a later tool or persistence error to a previous request.
+		if detail.Kind != ai.FailureUnknown {
+			s.logModelRequestFailure(rt.agent.Provider, rt.agent.Client, err, detail, requests.failedRequest)
+		}
+		if partial {
 			// The partial reply kept when the stream failed.
 			messages[latestAssistant].ErrorDetail = failure
 			rt.agent.RestoreMessages(messages)
@@ -2137,7 +2144,7 @@ func (s *Server) executeRun(rt *runtimeSession, ctx context.Context, end func(),
 			rt.runs[in.ClientRequestID] = rec
 		}
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if cancelled {
 		s.evaluateGoal(ctx, rt, runID, "cancelled")
 		finish(protocol.EventRunCancelled, protocol.RunTerminal{State: "cancelled", CancelReason: cancelReason})
 	} else if err != nil {

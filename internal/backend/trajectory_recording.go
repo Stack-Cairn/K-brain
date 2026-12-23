@@ -32,10 +32,13 @@ type trajectoryRequestState struct {
 	mu                                        sync.Mutex
 	headers                                   map[string]bool
 	origin                                    string
+	started, lastAttempt                      time.Time
 }
 type trajectoryObserver struct {
 	rt    *runtimeSession
 	runID string
+	// Only the main agent writes this, synchronously at the end of Stream.
+	failedRequest *failedModelRequest
 }
 
 func sectionDigest(content string) string {
@@ -133,7 +136,15 @@ func (o *trajectoryObserver) Start(ctx context.Context, in agent.RequestObservat
 			_, _ = o.publish("trajectory.failover", map[string]any{"request_id": state.ID, "task_id": state.TaskID, "from": event.From, "to": event.To, "attempt": event.Attempt, "target_index": event.TargetIndex, "error": event.Error}, "")
 		}
 	})
+	state.started = time.Now()
 	trace := &httptrace.ClientTrace{
+		// GetConn also fires for a reused connection. Reset the attempt clock
+		// across HTTP retries without counting the preceding backoff.
+		GetConn: func(string) {
+			state.mu.Lock()
+			state.lastAttempt = time.Now()
+			state.mu.Unlock()
+		},
 		WroteHeaderField: func(name string, _ []string) { state.mu.Lock(); state.headers[name] = true; state.mu.Unlock() },
 		WroteHeaders: func() {
 			state.mu.Lock()
@@ -156,12 +167,18 @@ func (o *trajectoryObserver) End(ctx context.Context, message ai.Message, usage 
 		return
 	}
 	state.mu.Lock()
-	provider := state.Provider
+	provider, lastAttempt := state.Provider, state.lastAttempt
+	ended := time.Now()
 	state.mu.Unlock()
 	if state.TaskID != "" {
 		o.rt.addSubagentUsage(state.TaskID, protocol.FromAIUsage(&usage))
+	} else if err != nil {
+		o.failedRequest = &failedModelRequest{err: err, started: state.started, lastAttempt: lastAttempt, ended: ended}
+	} else {
+		o.failedRequest = nil
 	}
 	payload := map[string]any{"request_id": state.ID, "task_id": state.TaskID, "provider": provider, "model": state.Model, "stop_reason": message.StopReason, "usage": protocol.FromAIUsage(&usage), "status": "complete"}
+	payload["duration_ms"] = ended.Sub(state.started).Milliseconds()
 	if err != nil {
 		payload["status"] = "error"
 		payload["error"] = err.Error()
